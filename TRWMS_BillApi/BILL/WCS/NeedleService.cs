@@ -3,6 +3,7 @@ using SqlSugar;
 using System;
 using System.Collections.Generic;
 using System.Data;
+using TR.ORM;
 
 namespace TRXWMS.BILL.WCS
 {
@@ -436,6 +437,59 @@ UPDATE wms_needle_inventory SET STATUS='AVAILABLE', LASTEDITOR=@cr, LASTEDITTIME
                 }
             }
 
+            return ReserveAvailableNeedles(db, container, reserveOrder, mach, outtarget, creator);
+        }
+
+        // 换料与建新单共用逐针履历。重选原盒时，仅补占尚可用的针。
+        public static int ReserveReplacementContainer(SqlSugarClient db, string container, string originalContainer,
+                                                      string orderId, string outtarget, string editor)
+        {
+            if (string.IsNullOrWhiteSpace(container) || string.IsNullOrWhiteSpace(orderId))
+                throw new ArgumentException("换料预占缺少盒号或工单号。");
+
+            var rows = db.Ado.GetDataTable(@"
+SELECT STATUS, RESERVEORDER FROM wms_needle_inventory
+ WHERE CONTAINER=@ctn AND ENABLED=1 FOR UPDATE",
+                new List<SugarParameter> { new SugarParameter("@ctn", container) });
+            if (rows.Rows.Count == 0)
+                return 0;
+
+            bool originalBox = string.Equals(container.Trim(), originalContainer?.Trim(), StringComparison.OrdinalIgnoreCase);
+            int available = 0;
+            int retained = 0;
+            foreach (DataRow row in rows.Rows)
+            {
+                string status = row["STATUS"].ToString();
+                if (status == ST_AVAILABLE)
+                    available++;
+                if (status == ST_RESERVED)
+                {
+                    if (!originalBox || !string.Equals(row["RESERVEORDER"].ToString(), orderId, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("补配盒 " + container + " 存在不属于本次换料的单针预占。");
+                    retained++;
+                }
+            }
+            if (available == 0)
+            {
+                if (retained > 0)
+                    return 0;
+                throw new InvalidOperationException("补配盒 " + container + " 无可用针。");
+            }
+
+            object machine = db.Ado.GetScalar(@"
+SELECT OUTMACHINENO FROM wms_needle_transaction
+ WHERE TOCONTAINER=@original AND SOURCEORDER=@ro AND BIZTYPE='RESERVE'
+ ORDER BY CREATETIME DESC, ID DESC LIMIT 1",
+                new List<SugarParameter> { new SugarParameter("@original", originalContainer), new SugarParameter("@ro", orderId) });
+            return ReserveAvailableNeedles(db, container, orderId, machine, outtarget, editor, available);
+        }
+
+        private static int ReserveAvailableNeedles(SqlSugarClient db, string container, string reserveOrder,
+                                                   object mach, string outtarget, string creator, int? expected = null)
+        {
+            string filter = " WHERE CONTAINER=@ctn AND STATUS='AVAILABLE'";
+            if (expected.HasValue)
+                filter += " AND ENABLED=1";
             int n = db.Ado.ExecuteCommand(@"
 INSERT INTO wms_needle_transaction
       (ID, NEEDLEID, NEEDLENO, BIZTYPE, SOURCEORDER, FROMSTATUS, TOSTATUS,
@@ -444,8 +498,7 @@ INSERT INTO wms_needle_transaction
 SELECT UUID(), ID, NEEDLENO, 'RESERVE', @ro, STATUS, 'RESERVED',
        ITEMCODE, ITEMCODE, CONTAINER, CONTAINER, POSITIONCODE, POSITIONCODE,
        INBOUNDSOURCE, @mach, @ot, '', @cr, sysdate()
-  FROM wms_needle_inventory
- WHERE CONTAINER=@ctn AND STATUS='AVAILABLE'",
+  FROM wms_needle_inventory" + filter,
                 new List<SugarParameter>() {
                     new SugarParameter("@ro", reserveOrder),
                     new SugarParameter("@mach", DbNullIfNull(mach)),
@@ -453,14 +506,15 @@ SELECT UUID(), ID, NEEDLENO, 'RESERVE', @ro, STATUS, 'RESERVED',
                     new SugarParameter("@ctn", container),
                     new SugarParameter("@cr", creator)
                 });
+            if (expected.HasValue && n != expected.Value)
+                throw new InvalidOperationException("换料预占针数与履历数量不一致。");
             if (n > 0)
             {
-                db.Ado.ExecuteCommand(@"
+                int updated = db.Ado.ExecuteCommand(@"
 UPDATE wms_needle_inventory
    SET STATUS='RESERVED', RESERVEORDER=@ro,
        OUTMACHINENO=COALESCE(@mach, OUTMACHINENO), OUTTARGET=COALESCE(@ot, OUTTARGET),
-       LASTEDITOR=@cr, LASTEDITTIME=sysdate()
- WHERE CONTAINER=@ctn AND STATUS='AVAILABLE'",
+       LASTEDITOR=@cr, LASTEDITTIME=sysdate()" + filter,
                     new List<SugarParameter>() {
                         new SugarParameter("@ro", reserveOrder),
                         new SugarParameter("@mach", DbNullIfNull(mach)),
@@ -468,6 +522,8 @@ UPDATE wms_needle_inventory
                         new SugarParameter("@ctn", container),
                         new SugarParameter("@cr", creator)
                     });
+                if (expected.HasValue && updated != n)
+                    throw new InvalidOperationException("换料预占针数与库存更新数量不一致。");
             }
             return n;
         }
@@ -478,18 +534,14 @@ UPDATE wms_needle_inventory
         /// </summary>
         public static int UnreserveContainer(SqlSugarClient db, string container, string sourceOrder, string creator)
         {
-            int n = BulkTxn(db, container, "UNRESERVE", sourceOrder, ST_RESERVED, ST_AVAILABLE, null, creator);
-            if (n > 0)
-            {
-                db.Ado.ExecuteCommand(@"
-UPDATE wms_needle_inventory SET STATUS='AVAILABLE', RESERVEORDER=NULL, LASTEDITOR=@cr, LASTEDITTIME=sysdate()
- WHERE CONTAINER=@ctn AND STATUS='RESERVED'",
-                    new List<SugarParameter>() {
-                        new SugarParameter("@ctn", container),
-                        new SugarParameter("@cr", creator)
-                    });
-            }
-            return n;
+            return UnreserveContainer(db, container, sourceOrder, creator, matchReserveOrder: false);
+        }
+
+        /// <summary>按预占单号释放时，库存和履历均只匹配本盒、本单据的预占针。</summary>
+        public static int UnreserveContainer(SqlSugarClient db, string container, string sourceOrder, string creator,
+                                             bool matchReserveOrder)
+        {
+            return NeedleReservationStore.UnreserveContainer(db, container, sourceOrder, creator, matchReserveOrder);
         }
 
         /// <summary>入库绑定取消（入库任务被清除）：本盒 INBOUND_PENDING → BIND_CANCELLED。</summary>
@@ -633,6 +685,16 @@ UPDATE wms_needle_inventory
         private static int BulkTxn(SqlSugarClient db, string container, string biztype, string sourceOrder,
                                    string fromStatusFilter, string toStatus, string outtarget, string creator)
         {
+            var parameters = new List<SugarParameter>
+            {
+                new SugarParameter("@biz", biztype),
+                new SugarParameter("@so", sourceOrder),
+                new SugarParameter("@to", toStatus),
+                new SugarParameter("@ot", DbNullIfNull(outtarget)),
+                new SugarParameter("@cr", creator),
+                new SugarParameter("@ctn", container),
+                new SugarParameter("@fs", fromStatusFilter)
+            };
             return db.Ado.ExecuteCommand(@"
 INSERT INTO wms_needle_transaction
       (ID, NEEDLEID, NEEDLENO, BIZTYPE, SOURCEORDER, FROMSTATUS, TOSTATUS,
@@ -642,16 +704,7 @@ SELECT UUID(), ID, NEEDLENO, @biz, @so, STATUS, @to,
        ITEMCODE, ITEMCODE, CONTAINER, CONTAINER, POSITIONCODE, POSITIONCODE,
        INBOUNDSOURCE, OUTMACHINENO, @ot, '', @cr, sysdate()
   FROM wms_needle_inventory
- WHERE CONTAINER=@ctn AND STATUS=@fs",
-                new List<SugarParameter>() {
-                    new SugarParameter("@biz", biztype),
-                    new SugarParameter("@so", sourceOrder),
-                    new SugarParameter("@to", toStatus),
-                    new SugarParameter("@ot", DbNullIfNull(outtarget)),
-                    new SugarParameter("@cr", creator),
-                    new SugarParameter("@ctn", container),
-                    new SugarParameter("@fs", fromStatusFilter)
-                });
+ WHERE CONTAINER=@ctn AND STATUS=@fs", parameters);
         }
 
         /// <summary>整盒绑定履历：新针使用已生成的 ID，旧针保留批量查询得到的变更前镜像。</summary>

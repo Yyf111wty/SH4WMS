@@ -23,6 +23,7 @@ using TRWMS_BillApi.Models.Request;
 using System.Data;
 using System.Diagnostics;
 using SqlSugar.Extensions;
+using TR.ORM;
 using TR.ORM.Model;
 
 namespace TRXWMS.BILL.WCS
@@ -7663,68 +7664,15 @@ SELECT ID ,ZONECODE,TYPE  FROM wms_stocker_task WHERE SOURCEORDER=@SOURCEORDER  
 						dbcontext.Db.Ado.BeginTran();
 						var ZONECODE = a.Rows[0]["ZONECODE"].ToString();
 						var TYPE = a.Rows[0]["TYPE"].ToString();
-						if (TYPE == "2")//出库
+						if (TYPE == "2") // 出库
 						{
-
-							string outsql = @"
-SELECT ID  FROM wms_bill_putoutheader WHERE SOURCEORDER=@SOURCEORDER  and CONTAINER=@CONTAINER 
-";
-							var gg = dbcontext.Db.Ado.GetDataTable(outsql, new List<SugarParameter>()
-					{
-
-						new SugarParameter("@SOURCEORDER",TASK_NO),
-						new SugarParameter("@CONTAINER",LENUM)
-
-					});
-							if (gg != null && gg.Rows.Count > 0)
+							bool cleared = OutboundCancellationStore.ClearPendingTask(dbcontext.Db, a.Rows[0]["ID"].ToString(), "取消出库");
+							reslutJson = new ReslutSapJson
 							{
-								var headid = gg.Rows[0]["ID"].ToString();
-								//删除出库单及明细  删除堆垛机任务
-								string delheadsql = @"
-DELETE FROM    wms_bill_putoutbody WHERE HEADERID=@HEADERID 
-";
-								dbcontext.Db.Ado.ExecuteCommand(delheadsql, new List<SugarParameter>()
-					{
-						new SugarParameter("@HEADERID",headid)
-
-					});
-								string delbodysql = @"
-DELETE FROM    wms_bill_putoutheader WHERE SOURCEORDER=@SOURCEORDER  and CONTAINER=@CONTAINER 
-";
-								dbcontext.Db.Ado.ExecuteCommand(delbodysql, new List<SugarParameter>()
-					{
-						new SugarParameter("@SOURCEORDER",TASK_NO),
-						new SugarParameter("@CONTAINER",LENUM)
-
-					});
-								string delsql = @"
-DELETE FROM    wms_stocker_task WHERE SOURCEORDER=@SOURCEORDER  and CONTAINER=@CONTAINER 
-";
-								dbcontext.Db.Ado.ExecuteCommand(delsql, new List<SugarParameter>()
-					{
-						new SugarParameter("@SOURCEORDER",TASK_NO),
-						new SugarParameter("@CONTAINER",LENUM)
-
-					});
-								reslutJson = new ReslutSapJson()
-								{
-									SUCCESS = "1",
-									MESSAGE = "取消成功"
-
-								};
-								LOGService.WriteOperateLogF(string.Format("任务号:{0}", TASK_NO), "取消指定任务", ip);
-							}
-							else
-							{
-								reslutJson = new ReslutSapJson()
-								{
-									SUCCESS = "0",
-									MESSAGE = "失败:无查询到出入库记录"
-
-								};
-								LOGService.WriteOperateLogF(string.Format("任务号:{0}", TASK_NO), "取消指定任务", ip);
-							}
-
+								SUCCESS = cleared ? "1" : "0",
+								MESSAGE = cleared ? "取消成功" : "失败:未找到唯一的待取消出库单"
+							};
+							LOGService.WriteOperateLogF(string.Format("任务号:{0}", TASK_NO), "取消指定任务", ip);
 						}
 						else
 						{
@@ -7788,6 +7736,7 @@ DELETE FROM    wms_stocker_task WHERE SOURCEORDER=@SOURCEORDER  and CONTAINER=@C
 							}
 
 						}
+						dbcontext.Db.Ado.CommitTran();
 					}
 
 				}

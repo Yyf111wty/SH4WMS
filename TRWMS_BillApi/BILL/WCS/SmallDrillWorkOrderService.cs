@@ -4,6 +4,7 @@ using System.Data;
 using System.Linq;
 using System.Text.RegularExpressions;
 using SqlSugar;
+using TR.ORM;
 using TR.ORM.Model;
 using TR.Service;
 using TRWMS_BillApi.Models.Response;
@@ -29,7 +30,6 @@ namespace TRXWMS.BILL.WCS
         private readonly wms_bill_putoutheaderService _putoutHeaderService = new wms_bill_putoutheaderService();
         private readonly wms_bill_putoutbodyService _putoutBodyService = new wms_bill_putoutbodyService();
         private readonly wms_stocker_taskService _taskService = new wms_stocker_taskService();
-        private readonly wms_base_locationService _locationService = new wms_base_locationService();
 
         // 同一个请求内只加载一次，避免重复全量取数（明细接口原来会各取两遍）
         private List<wms_bill_putoutheader> _headersCacheAll;
@@ -284,18 +284,14 @@ namespace TRXWMS.BILL.WCS
                 }
 
                 int released = 0;
-                if (header.STATE == 0)
+                int releasedNeedles = 0;
+                int taskAffected;
+                using (var transaction = DbTransactionScope.Begin())
                 {
-                    released = ReleaseLocationForHeader(header, editor) ? 1 : 0;
+                    taskAffected = CancelTray(header, orderId, reason, editor, ref released, ref releasedNeedles);
+                    transaction.Commit();
                 }
 
-                header.STATE = 5;
-                header.REMARK = AppendRemarkTag(header.REMARK, AbnormalTag + ":" + reason);
-                header.LASTEDITOR = editor;
-                header.LASTEDITTIME = DateTime.Now;
-                _putoutHeaderService.Update(header);
-
-                int taskAffected = MarkTasksAbnormalForTray(orderId, skuSeq, container, editor);
                 result.AffectedCount = 1 + taskAffected;
                 result.Success = true;
                 result.ReleasedLocations = released;
@@ -310,6 +306,8 @@ namespace TRXWMS.BILL.WCS
                 {
                     result.Message = string.Format("托盘 {0} 已标记异常（出库单 1 条，任务 {1} 条）。", container, taskAffected);
                 }
+                if (releasedNeedles > 0)
+                    result.Message += string.Format("已解除单针预占 {0} 支。", releasedNeedles);
                 LOGService.WriteOperateLogT(result.Message, "小钻工单-单盒异常", ip ?? string.Empty);
             }
             catch (Exception ex)
@@ -319,6 +317,45 @@ namespace TRXWMS.BILL.WCS
             }
 
             return result;
+        }
+
+        private int CancelTray(wms_bill_putoutheader header, string orderId, string reason, string editor,
+                               ref int releasedLocations, ref int releasedNeedles)
+        {
+            int taskAffected = MarkTasksAbnormalForTray(orderId, header.SKUSEQ, header.CONTAINER, editor);
+            UpdateAbnormalHeader(header, AbnormalTag + ":" + reason, editor);
+
+            var db = _db.Db;
+            if (header.STATE == 0)
+            {
+                if (OutboundCancellationStore.ReleaseLocation(db, header, editor))
+                    releasedLocations++;
+                releasedNeedles += NeedleReservationStore.ReleaseForPutout(db, header.CONTAINER, header.ID, header.ORDERID, editor);
+            }
+            else
+            {
+                releasedNeedles += OutboundCancellationStore.ReleaseAbnormalReservation(db, header, editor);
+            }
+
+            return taskAffected;
+        }
+
+        private void UpdateAbnormalHeader(wms_bill_putoutheader header, string tag, string editor)
+        {
+            string remark = AppendRemarkTag(header.REMARK, tag);
+            DateTime now = DateTime.Now;
+            int updated = _db.Db.Updateable<wms_bill_putoutheader>()
+                .SetColumns(h => new wms_bill_putoutheader
+                {
+                    STATE = 5,
+                    REMARK = remark,
+                    LASTEDITOR = editor,
+                    LASTEDITTIME = now
+                })
+                .Where(h => h.ID == header.ID && h.STATE == header.STATE && h.REMARK == header.REMARK)
+                .ExecuteCommand();
+            if (updated != 1)
+                throw new InvalidOperationException("出库记录状态已变化，请刷新工单后重试。");
         }
 
         private int MarkTasksAbnormalForTray(string orderId, int skuSeq, string container, string editor)
@@ -340,6 +377,16 @@ namespace TRXWMS.BILL.WCS
                 new SugarParameter("@ORDERPREFIX", orderPrefix + "%")
             };
 
+            var db = _db.Db;
+            // 锁住本盒可能被更新的任务，防止检查后被堆垛机领取。
+            var tasks = db.Ado.GetDataTable(@"
+SELECT STATE FROM wms_stocker_task
+WHERE TYPE = 2 AND ENDTAXI = @ENDTAXI AND CONTAINER = @CONTAINER
+  AND SKUSEQ = @SKUSEQ AND STATE BETWEEN 0 AND 2
+FOR UPDATE", parameters);
+            if (tasks.Rows.Cast<DataRow>().Any(row => Convert.ToInt32(row["STATE"]) == 1))
+                throw new InvalidOperationException("存在堆垛机执行中的托盘，请稍后再取消。");
+
             string updateSql = @"
 UPDATE wms_stocker_task
 SET STATE = 5,
@@ -355,14 +402,14 @@ WHERE TYPE = 2
   AND ORDERINFO IS NOT NULL
   AND ORDERINFO LIKE @ORDERPREFIX";
 
-            int affected = _db.Db.Ado.ExecuteCommand(updateSql, parameters);
+            int affected = db.Ado.ExecuteCommand(updateSql, parameters);
             if (affected > 0)
             {
                 return affected;
             }
 
             // 兜底：部分历史数据 ORDERINFO 格式不一致，按容器+规格序号匹配小钻出库任务
-            return _db.Db.Ado.ExecuteCommand(@"
+            return db.Ado.ExecuteCommand(@"
 UPDATE wms_stocker_task
 SET STATE = 5,
     LASTEDITOR = @EDITOR,
@@ -483,60 +530,73 @@ WHERE TYPE = 2
                     orderInfo = orderId + "-" + actualSourceOrder + "-1-" + skuSeq;
                 }
 
-                _db.Db.Ado.ExecuteCommand(
-                    @"UPDATE wms_base_location SET OUTENABLED=0 WHERE LOCATIONCODE=@LOCATION",
-                    new SugarParameter("@LOCATION", location));
+                using (var transaction = DbTransactionScope.Begin())
+                {
+                    var db = _db.Db;
+                    UpdateAbnormalHeader(abnormalHeader, "已换料", editor);
 
-                string headerId = Guid.NewGuid().ToString("D");
-                string headerRemark = BuildReplacementRemark(abnormalHeader, abnormalContainer);
+                    int claimed = db.Ado.ExecuteCommand(@"
+UPDATE wms_base_location SET OUTENABLED=0
+ WHERE LOCATIONCODE=@LOCATION AND CONTAINER=@CONTAINER AND OUTENABLED=1 AND ISAVIALABLE=0",
+                        new List<SugarParameter>
+                        {
+                            new SugarParameter("@LOCATION", location),
+                            new SugarParameter("@CONTAINER", newContainer)
+                        });
+                    if (claimed != 1)
+                        throw new InvalidOperationException("补配托盘的库位状态已变化，请刷新后重试。");
 
-                _db.Db.Ado.ExecuteCommand(@"
+                    NeedleService.ReserveReplacementContainer(db, newContainer, abnormalContainer, orderId, SmallDrillTarget, editor);
+
+                    string headerId = Guid.NewGuid().ToString("D");
+                    string headerRemark = BuildReplacementRemark(abnormalHeader, abnormalContainer);
+
+                    db.Ado.ExecuteCommand(@"
 INSERT INTO wms_bill_putoutheader (ID,ZONECODE,SOURCEORDER,CONTAINER,CONTAINERTYPE,QUESTFLAG,STATE,TARGET,LOCATIONCODE,ENABLED,REMARK,CREATOR,CREATETIME,SKUSEQ,ORDERID)
 VALUES(@ID,'101',@SOURCEORDER,@CONTAINER,'0',0,0,'1002',@LOCATION,1,@REMARK,@CREATOR,SYSDATE(),@SKUSEQ,@ORDERID)",
-                    new List<SugarParameter>
-                    {
-                        new SugarParameter("@ID", headerId),
-                        new SugarParameter("@SOURCEORDER", actualSourceOrder),
-                        new SugarParameter("@CONTAINER", newContainer),
-                        new SugarParameter("@LOCATION", location),
-                        new SugarParameter("@REMARK", headerRemark),
-                        new SugarParameter("@CREATOR", editor),
-                        new SugarParameter("@SKUSEQ", skuSeq),
-                        new SugarParameter("@ORDERID", orderId)
-                    });
+                        new List<SugarParameter>
+                        {
+                            new SugarParameter("@ID", headerId),
+                            new SugarParameter("@SOURCEORDER", actualSourceOrder),
+                            new SugarParameter("@CONTAINER", newContainer),
+                            new SugarParameter("@LOCATION", location),
+                            new SugarParameter("@REMARK", headerRemark),
+                            new SugarParameter("@CREATOR", editor),
+                            new SugarParameter("@SKUSEQ", skuSeq),
+                            new SugarParameter("@ORDERID", orderId)
+                        });
 
-                _db.Db.Ado.ExecuteCommand(@"
+                    db.Ado.ExecuteCommand(@"
 INSERT INTO wms_bill_putoutbody (ID,HEADERID,ITEMCODE,LOT,TASK_NO_SN,CREATOR,CREATETIME)
 VALUES(@ID,@HEADERID,@ITEMCODE,'','',@CREATOR,SYSDATE())",
-                    new List<SugarParameter>
-                    {
-                        new SugarParameter("@ID", Guid.NewGuid().ToString("D")),
-                        new SugarParameter("@HEADERID", headerId),
-                        new SugarParameter("@ITEMCODE", actualSourceOrder),
-                        new SugarParameter("@CREATOR", editor)
-                    });
+                        new List<SugarParameter>
+                        {
+                            new SugarParameter("@ID", Guid.NewGuid().ToString("D")),
+                            new SugarParameter("@HEADERID", headerId),
+                            new SugarParameter("@ITEMCODE", actualSourceOrder),
+                            new SugarParameter("@CREATOR", editor)
+                        });
 
-                string taskId = Guid.NewGuid().ToString("D");
-                _db.Db.Ado.ExecuteCommand(@"
+                    string taskId = Guid.NewGuid().ToString("D");
+                    db.Ado.ExecuteCommand(@"
 INSERT INTO wms_stocker_task (ID,CODE,ENDTAXI,CONTAINER,STARTTAXI,TYPE,STARTTIME,ZONECODE,SOURCEORDER,PRIORITY,STATE,CREATETIME,CREATOR,LASTEDITOR,LASTEDITTIME,SKUSEQ,TASKMODE,ORDERINFO,WORKNAME)
 VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYSDATE(),@CREATOR,@CREATOR,SYSDATE(),@SKUSEQ,'NORMAL',@ORDERINFO,@WORKNAME)",
-                    new List<SugarParameter>
-                    {
-                        new SugarParameter("@ID", taskId),
-                        new SugarParameter("@CODE", taskId),
-                        new SugarParameter("@CONTAINER", newContainer),
-                        new SugarParameter("@START", location),
-                        new SugarParameter("@SOURCEORDER", actualSourceOrder),
-                        new SugarParameter("@CREATOR", editor),
-                        new SugarParameter("@SKUSEQ", skuSeq),
-                        new SugarParameter("@ORDERINFO", orderInfo),
-                        new SugarParameter("@WORKNAME", workname)
-                    });
+                        new List<SugarParameter>
+                        {
+                            new SugarParameter("@ID", taskId),
+                            new SugarParameter("@CODE", taskId),
+                            new SugarParameter("@CONTAINER", newContainer),
+                            new SugarParameter("@START", location),
+                            new SugarParameter("@SOURCEORDER", actualSourceOrder),
+                            new SugarParameter("@CREATOR", editor),
+                            new SugarParameter("@SKUSEQ", skuSeq),
+                            new SugarParameter("@ORDERINFO", orderInfo),
+                            new SugarParameter("@WORKNAME", workname)
+                        });
 
-                abnormalHeader.REMARK = AppendRemarkTag(abnormalHeader.REMARK, "已换料");
-                abnormalHeader.LASTEDITOR = editor;
-                abnormalHeader.LASTEDITTIME = DateTime.Now;
-                _putoutHeaderService.Update(abnormalHeader);
+                    OutboundCancellationStore.ReleaseAbnormalReservation(db, abnormalHeader, editor);
+                    transaction.Commit();
+                }
 
                 result.Success = true;
                 result.NewContainer = newContainer;
@@ -730,14 +790,17 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                 var awaitingSwapHeaders = orderHeaders.Where(IsAbnormalAwaitingSwapHeader).ToList();
                 int headerAffected = 0;
                 int taskAffected = 0;
-                foreach (var header in awaitingSwapHeaders)
+                using (var transaction = DbTransactionScope.Begin())
                 {
-                    header.REMARK = AppendRemarkTag(header.REMARK, AbnormalTag + ":" + reason);
-                    header.LASTEDITOR = editor;
-                    header.LASTEDITTIME = DateTime.Now;
-                    _putoutHeaderService.Update(header);
-                    headerAffected++;
-                    taskAffected += MarkTasksAbnormalForTray(orderId, header.SKUSEQ, header.CONTAINER, editor);
+                    var db = _db.Db;
+                    foreach (var header in awaitingSwapHeaders.OrderBy(h => h.ID))
+                    {
+                        taskAffected += MarkTasksAbnormalForTray(orderId, header.SKUSEQ, header.CONTAINER, editor);
+                        UpdateAbnormalHeader(header, AbnormalTag + ":" + reason, editor);
+                        OutboundCancellationStore.ReleaseAbnormalReservation(db, header, editor);
+                        headerAffected++;
+                    }
+                    transaction.Commit();
                 }
 
                 result.Success = true;
@@ -829,34 +892,32 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                 int headerAffected = 0;
                 int taskAffected = 0;
                 int released = 0;
-                foreach (var header in orderHeaders.Where(h => h.STATE == 0 || h.STATE == 2).ToList())
+                int releasedNeedles = 0;
+                using (var transaction = DbTransactionScope.Begin())
                 {
-                    if (header.STATE == 0)
+                    foreach (var header in orderHeaders.Where(h => h.STATE == 0 || h.STATE == 2).OrderBy(h => h.ID))
                     {
-                        if (ReleaseLocationForHeader(header, editor))
-                        {
-                            released++;
-                        }
+                        taskAffected += CancelTray(header, orderId, reason, editor, ref released, ref releasedNeedles);
+                        headerAffected++;
                     }
 
-                    header.STATE = 5;
-                    header.REMARK = AppendRemarkTag(header.REMARK, AbnormalTag + ":" + reason);
-                    header.LASTEDITOR = editor;
-                    header.LASTEDITTIME = DateTime.Now;
-                    _putoutHeaderService.Update(header);
-                    headerAffected++;
-                    taskAffected += MarkTasksAbnormalForTray(orderId, header.SKUSEQ, header.CONTAINER, editor);
+                    var db = _db.Db;
+                    foreach (var header in orderHeaders.Where(h => h.STATE == 5).OrderBy(h => h.ID))
+                        releasedNeedles += OutboundCancellationStore.ReleaseAbnormalReservation(db, header, editor);
+
+                    transaction.Commit();
                 }
 
                 result.Success = true;
                 result.AffectedCount = headerAffected;
                 result.ReleasedLocations = released;
                 result.Message = string.Format(
-                    "工单 {0} 已整单取消：标记异常 {1} 个托盘，更新任务 {2} 条，释放库位 {3} 个",
+                    "工单 {0} 已整单取消：标记异常 {1} 个托盘，更新任务 {2} 条，释放库位 {3} 个，解除单针预占 {4} 支",
                     orderId,
                     headerAffected,
                     taskAffected,
-                    released);
+                    released,
+                    releasedNeedles);
                 LOGService.WriteOperateLogT(result.Message, "小钻工单-整单取消", ip ?? string.Empty);
             }
             catch (Exception ex)
@@ -901,34 +962,27 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
             int headerAffected = 0;
             int taskAffected = 0;
             int released = 0;
-            foreach (var header in headers)
+            int releasedNeedles = 0;
+            using (var transaction = DbTransactionScope.Begin())
             {
-                if (header.STATE == 0)
+                foreach (var header in headers.OrderBy(h => h.ID))
                 {
-                    if (ReleaseLocationForHeader(header, editor))
-                    {
-                        released++;
-                    }
+                    taskAffected += CancelTray(header, orderId, reason, editor, ref released, ref releasedNeedles);
+                    headerAffected++;
                 }
-
-                header.STATE = 5;
-                header.REMARK = AppendRemarkTag(header.REMARK, AbnormalTag + ":" + reason);
-                header.LASTEDITOR = editor;
-                header.LASTEDITTIME = DateTime.Now;
-                _putoutHeaderService.Update(header);
-                headerAffected++;
-                taskAffected += MarkTasksAbnormalForTray(orderId, skuSeq, header.CONTAINER, editor);
+                transaction.Commit();
             }
 
             result.Success = true;
             result.AffectedCount = headerAffected;
             result.ReleasedLocations = released;
             result.Message = string.Format(
-                "规格 SKUSEQ={0} 已取消：标记异常 {1} 个托盘，更新任务 {2} 条，释放库位 {3} 个",
+                "规格 SKUSEQ={0} 已取消：标记异常 {1} 个托盘，更新任务 {2} 条，释放库位 {3} 个，解除单针预占 {4} 支",
                 skuSeq,
                 headerAffected,
                 taskAffected,
-                released);
+                released,
+                releasedNeedles);
             LOGService.WriteOperateLogT(result.Message, logTitle, ip ?? string.Empty);
             return result;
         }
@@ -1992,36 +2046,6 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
         private static bool IsNormalTaskMode(wms_stocker_task task)
         {
             return string.Equals((task.TASKMODE ?? string.Empty).Trim(), "NORMAL", StringComparison.OrdinalIgnoreCase);
-        }
-
-        private bool ReleaseLocationForHeader(wms_bill_putoutheader header, string editor)
-        {
-            if (header == null || string.IsNullOrWhiteSpace(header.LOCATIONCODE))
-            {
-                return false;
-            }
-
-            string zoneCode = string.IsNullOrWhiteSpace(header.ZONECODE) ? "101" : header.ZONECODE.Trim();
-            string locationCode = header.LOCATIONCODE.Trim();
-            string container = (header.CONTAINER ?? string.Empty).Trim();
-
-            var location = _locationService
-                .Query(t =>
-                    t.ZONECODE == zoneCode
-                    && t.LOCATIONCODE == locationCode
-                    && (string.IsNullOrEmpty(container) || t.CONTAINER == container))
-                .FirstOrDefault();
-
-            if (location == null || location.OUTENABLED != 0)
-            {
-                return false;
-            }
-
-            location.OUTENABLED = 1;
-            location.LASTEDITOR = editor;
-            location.LASTEDITTIME = DateTime.Now;
-            _locationService.Update(location);
-            return true;
         }
 
         #endregion

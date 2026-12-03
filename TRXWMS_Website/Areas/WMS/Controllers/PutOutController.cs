@@ -7,6 +7,7 @@ using System.Web.Mvc;
 using System.Web.SessionState;
 using TR.IService;
 using TR.Model;
+using TR.ORM;
 using TR.ORM.Model;
 using TR.Service;
 using TRWMS_Website.Filters;
@@ -20,7 +21,6 @@ namespace TRXWMS_Website.Areas.WMS.Controllers
     {
         Iwms_bill_putoutheaderService service = new wms_bill_putoutheaderService();
         wms_bill_putoutbodyService bodyservice = new wms_bill_putoutbodyService();
-        wms_base_locationService locationservice = new wms_base_locationService();
         // GET: WMS/PutIn
         public ActionResult Index()
         {
@@ -164,63 +164,24 @@ namespace TRXWMS_Website.Areas.WMS.Controllers
 		[HttpPost]
 		public JsonResult DeleteHead(string ID)
 		{
-			wms_bill_putoutheader model = new wms_bill_putoutheader();
-			var result = true;
+			string editor = HttpContextHelper.GetCurrentUserName();
 			try
 			{
-				wms_bill_putoutheader oldmodel = service.Query(t => t.ID == ID).FirstOrDefault();
-				if (oldmodel == null)
+				using (var transaction = DbTransactionScope.Begin())
 				{
-					return Json(new { result = false, msg = "出库单不存在" }, JsonRequestBehavior.AllowGet);
+					bool deleted = OutboundCancellationStore.DeletePutout(SugarContext.GetInstance(), ID,
+						string.IsNullOrWhiteSpace(editor) ? "WMS" : editor.Trim());
+					if (!deleted)
+						return Json(new { result = false, msg = "出库单不存在" }, JsonRequestBehavior.AllowGet);
+
+					transaction.Commit();
 				}
-
-				ReleasePutOutLocationOccupation(oldmodel);
-
-				var list = bodyservice.Query(t => t.HEADERID == oldmodel.ID);
-				foreach (var item in list)
-				{
-					bodyservice.Delete(item);
-				}
-				model.ID = ID;
-				result = service.Delete(model);
-				return Json(new { result = result }, JsonRequestBehavior.AllowGet);
+				return Json(new { result = true }, JsonRequestBehavior.AllowGet);
 			}
-			catch (Exception ex)
+			catch (InvalidOperationException ex)
 			{
-				throw ex;
+				return Json(new { result = false, msg = ex.Message }, JsonRequestBehavior.AllowGet);
 			}
-		}
-
-		private void ReleasePutOutLocationOccupation(wms_bill_putoutheader putoutHeader)
-		{
-			if (putoutHeader == null || string.IsNullOrWhiteSpace(putoutHeader.LOCATIONCODE))
-			{
-				return;
-			}
-
-			string zoneCode = string.IsNullOrWhiteSpace(putoutHeader.ZONECODE) ? "101" : putoutHeader.ZONECODE.Trim();
-			string locationCode = putoutHeader.LOCATIONCODE.Trim();
-			string container = (putoutHeader.CONTAINER ?? string.Empty).Trim();
-			string editor = HttpContextHelper.GetCurrentUserName();
-			if (string.IsNullOrWhiteSpace(editor))
-			{
-				editor = "WMS";
-			}
-
-			var location = locationservice.Query(t =>
-				t.ZONECODE == zoneCode
-				&& t.LOCATIONCODE == locationCode
-				&& (string.IsNullOrEmpty(container) || t.CONTAINER == container)).FirstOrDefault();
-
-			if (location == null || location.OUTENABLED != 0)
-			{
-				return;
-			}
-
-			location.OUTENABLED = 1;
-			location.LASTEDITOR = editor;
-			location.LASTEDITTIME = DateTime.Now;
-			locationservice.Update(location);
 		}
 
 
