@@ -20,6 +20,7 @@ namespace TRWMS_BillApi.Models.Response
         public int AbnormalTrays { get; set; }
         public int PendingTrays { get; set; }
         public int SkuCount { get; set; }
+        public DateTime? LastEditTime { get; set; }
         public bool IsCurrentExecutingSpec { get; set; }
         public bool CanActivateNextSpec { get; set; }
         public bool CanActivateNextOrder { get; set; }
@@ -39,8 +40,15 @@ namespace TRWMS_BillApi.Models.Response
         public string CurrentOrderId { get; set; }
         public int CurrentSkuSeq { get; set; }
         public bool CanActivateNextOrder { get; set; }
-        /// <summary>CanActivateNextOrder=false 时的简要原因（便于现场排查）</summary>
         public string ActivateNextOrderBlockReason { get; set; }
+    }
+
+    public class SmallDrillWorkOrderHistoryPageResult
+    {
+        public int Page { get; set; }
+        public int Limit { get; set; }
+        public int Count { get; set; }
+        public List<SmallDrillWorkOrderTreeNode> Data { get; set; }
     }
 
     public class SmallDrillSpecTrayItem
@@ -56,6 +64,8 @@ namespace TRWMS_BillApi.Models.Response
         public string LocationCode { get; set; }
         public string Remark { get; set; }
         public DateTime? CreateTime { get; set; }
+        public int QuestFlag { get; set; }
+        public DateTime? LastEditTime { get; set; }
         public bool CanMarkAbnormal { get; set; }
         public bool CanSwap { get; set; }
         public bool AlreadySwappedOut { get; set; }
@@ -83,6 +93,38 @@ namespace TRWMS_BillApi.Models.Response
         public int NextSkuSeq { get; set; }
         public string NewContainer { get; set; }
         public int ReleasedLocations { get; set; }
+        public int ReleasedNeedles { get; set; }
+        public int SkippedCount { get; set; }
+        public int WcsCompletedCount { get; set; }
+        public int WcsInProgressCount { get; set; }
+        public int CancelableNotDispatchedCount { get; set; }
+        public bool RequiresConfirmation { get; set; }
+        public List<string> WcsCompletedContainers { get; set; }
         public int AffectedCount { get; set; }
+    }
+
+    public class SmallDrillStuckOrderDiagnoseItem
+    {
+        public string OrderId { get; set; }
+        public string OldStatus { get; set; }
+        public string NewStatus { get; set; }
+        public string Reason { get; set; }
+        public int HeaderCount { get; set; }
+        public int CancelledHeaderCount { get; set; }
+        public int DoneHeaderCount { get; set; }
+        public int PendingHeaderCount { get; set; }
+        public bool Repairable { get; set; }
+    }
+
+    public class SmallDrillStuckOrderDiagnoseResult
+    {
+        public bool DryRun { get; set; }
+        public int TotalChecked { get; set; }
+        public int RepairableCount { get; set; }
+        public int RepairedCount { get; set; }
+        public int UnrepairableCount { get; set; }
+        public List<SmallDrillStuckOrderDiagnoseItem> Details { get; set; }
+        public List<SmallDrillStuckOrderDiagnoseItem> UnrepairableDetails { get; set; }
+        public string Message { get; set; }
     }
 }

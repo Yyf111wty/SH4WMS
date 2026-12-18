@@ -2922,6 +2922,47 @@ INSERT INTO wms_bill_inventorybook (ID,SOURCEORDER,BARCODE,ITEMNAME,ITEMCODE,LOT
                     int b = 0;
 
                     //出库完成  1.更新出库单状态 2.更新堆垛机任务  3.删除库存，更新库位信息4.上报sap
+
+                    // ===== 幂等保护 =====
+                    // 同一个箱子因历史重复下发可能对应多条出库单，WCS 可能对同一完成事件重复上报。
+                    // 若命中记录已全部完成（STATE=2），直接返回成功，不再重复删库存/释放库位，避免二次处理导致回滚卡单。
+                    var existHeaders = dbcontext.Db.Ado.GetDataTable(
+                        "SELECT STATE FROM wms_bill_putoutheader WHERE SOURCEORDER=@SOURCEORDER AND CONTAINER=@CONTAINER AND LOCATIONCODE=@LOCATIONCODE AND TARGET=@TARGET",
+                        new List<SugarParameter>() {
+                            new SugarParameter("@SOURCEORDER", sourceOrder),
+                            new SugarParameter("@CONTAINER", container),
+                            new SugarParameter("@LOCATIONCODE", startTaxi),
+                            new SugarParameter("@TARGET", endTaxi)
+                        });
+                    bool alreadyFinished = existHeaders != null && existHeaders.Rows.Count > 0;
+                    if (alreadyFinished)
+                    {
+                        foreach (DataRow hr in existHeaders.Rows)
+                        {
+                            if (Convert.ToInt32(hr["STATE"]) != 2) { alreadyFinished = false; break; }
+                        }
+                    }
+                    if (alreadyFinished)
+                    {
+                        return new ReslutJson()
+                        {
+                            success = true,
+                            msg = "出库已完成（幂等返回）",
+                        };
+                    }
+
+                    // ===== 强制异常兜底：若该托盘曾被人工强制异常(STATE=5)，WCS 迟到的完成上报仍需执行收尾
+                    // （清空库存占用/删库存书/结束单头与任务），避免“实物已出库但库存仍占用”的账实不符；
+                    // 单头备注会记录“出库完成覆盖异常”，便于追溯。 =====
+                    bool hasAbnormalHeader = false;
+                    if (existHeaders != null)
+                    {
+                        foreach (DataRow hr in existHeaders.Rows)
+                        {
+                            if (Convert.ToInt32(hr["STATE"]) == 5) { hasAbnormalHeader = true; break; }
+                        }
+                    }
+
                     dbcontext.Db.Ado.BeginTran();
                     #region  注释
                     //查询是否是盘点出库
@@ -2944,21 +2985,25 @@ INSERT INTO wms_bill_inventorybook (ID,SOURCEORDER,BARCODE,ITEMNAME,ITEMCODE,LOT
 
                     {
 
-                        //更新库区绑定关系
+                        // ===== 出库完成：清空库位 / 任务置完成 / 单头置完成 / 删库存，均在本方法已开启的同一事务内，任一步异常整体回滚并记录日志 =====
+                        // 1) 清空原库位：按 LOCATIONCODE + CONTAINER 双条件更新，校验影响行数，避免 startTaxi 错位时静默清空 0 行
                         sql = @"
-UPDATE wms_base_location  SET SOURCEORDER=@SOURCEORDER,CONTAINER=@CONTAINER,ISAVIALABLE=1,OUTENABLED=0,CONTAINERTYPE=@CONTAINERTYPE,REMARK=@REMARK  WHERE ZONECODE=@ZONECODE  AND LOCATIONCODE=@LOCATIONCODE 
+UPDATE wms_base_location  SET SOURCEORDER='',CONTAINER='',ISAVIALABLE=1,OUTENABLED=0,CONTAINERTYPE='',REMARK=''  WHERE ZONECODE=@ZONECODE  AND LOCATIONCODE=@LOCATIONCODE  AND CONTAINER=@ORIGCONTAINER
 ";
                         b = dbcontext.Db.Ado.ExecuteCommand(sql, new List<SugarParameter>() {
-                                     new SugarParameter("@SOURCEORDER",""),
-                                        new SugarParameter("@CONTAINER",""),
-                                        new SugarParameter("@CONTAINERTYPE",""),
-                                        new SugarParameter("@REMARK",""),
-                                        new SugarParameter("@LOCATIONCODE",startTaxi),
-                                        new SugarParameter("@ZONECODE","101")
-
+                                     new SugarParameter("@LOCATIONCODE",startTaxi),
+                                     new SugarParameter("@ZONECODE","101"),
+                                     new SugarParameter("@ORIGCONTAINER",container)
                                     });
+                        if (b == 0)
+                        {
+                            LOGService.WriteOperateLogF(
+                                string.Format("出库完成-清空库位0行(需核对,startTaxi与库位不匹配或库位已空):任务ID={0},盒号={1},起始库位={2},源单={3}",
+                                    id, container, startTaxi, sourceOrder),
+                                "出库完成", ip);
+                        }
 
-                        //更新堆垛机任务状态
+                        // 2) 更新堆垛机任务为完成（若任务曾被置异常 STATE=5，此处一并结束，恢复为完成态）
                         sql = @"
 UPDATE wms_stocker_task SET STATE=2 ,FINISHTIME=sysdate(),LASTEDITOR='WCS' WHERE ID=@ID
 ";
@@ -2966,9 +3011,18 @@ UPDATE wms_stocker_task SET STATE=2 ,FINISHTIME=sysdate(),LASTEDITOR='WCS' WHERE
                     new SugarParameter("@ID",id),
 
                 });
-                        //更新出库单状态
+                        if (a == 0)
+                        {
+                            LOGService.WriteOperateLogF(
+                                string.Format("出库完成-堆垛机任务置完成0行(需核对):任务ID={0},盒号={1},源单={2}",
+                                    id, container, sourceOrder),
+                                "出库完成", ip);
+                        }
+
+                        // 3) 更新出库单为完成（按 源单+容器+库位+目标 匹配）；若原为强制异常 STATE=5，先在备注记录“出库完成覆盖异常”再结束
+                        // 注意：REMARK 赋值必须放在 STATE 赋值之前，MySQL 才能读到原 STATE=5，否则 CASE 恒不成立
                         sql = @"
-UPDATE wms_bill_putoutheader SET STATE =2,FINISHTIME=sysdate() WHERE SOURCEORDER=@SOURCEORDER AND CONTAINER=@CONTAINER AND LOCATIONCODE=@LOCATIONCODE  AND  TARGET=@TARGET
+UPDATE wms_bill_putoutheader SET REMARK = CASE WHEN STATE=5 THEN CONCAT(IFNULL(REMARK,''),';出库完成覆盖异常@',DATE_FORMAT(NOW(),'%Y-%m-%d %H:%i:%s')) ELSE REMARK END,STATE =2,FINISHTIME=sysdate() WHERE SOURCEORDER=@SOURCEORDER AND CONTAINER=@CONTAINER AND LOCATIONCODE=@LOCATIONCODE  AND  TARGET=@TARGET
 ";
                         int c = dbcontext.Db.Ado.ExecuteCommand(sql, new List<SugarParameter>() {
 
@@ -2977,7 +3031,15 @@ UPDATE wms_bill_putoutheader SET STATE =2,FINISHTIME=sysdate() WHERE SOURCEORDER
                                 new SugarParameter("@LOCATIONCODE",startTaxi),
                                   new SugarParameter("@TARGET",endTaxi)
                 });
-                        //删除库存
+                        if (c == 0)
+                        {
+                            LOGService.WriteOperateLogF(
+                                string.Format("出库完成-出库单置完成0行(需核对):盒号={0},源单={1},起始库位={2},目标={3},任务ID={4}",
+                                    container, sourceOrder, startTaxi, endTaxi, id),
+                                "出库完成", ip);
+                        }
+
+                        // 4) 删除库存
                         sql = @"
 DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE  
 ";
@@ -2988,11 +3050,25 @@ DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE
 
                 });
 
+                        LOGService.WriteOperateLogT(
+                            string.Format("出库完成事务:任务ID={0},盒号={1},源单={2},起始库位={3},目标={4},库位清空={5}行,任务置完成={6}行,单头置完成={7}行{8}",
+                                id, container, sourceOrder, startTaxi, endTaxi, b, a, c,
+                                hasAbnormalHeader ? ",覆盖异常单(已备注)" : ""),
+                            "出库完成", ip);
+
 
                     }
 
                     // ===== 单针改造：出库完成，本盒针 RESERVED/AVAILABLE→OUTBOUND，记录出库口 END-taxi =====
-                    NeedleService.MarkOutboundComplete(dbcontext.Db, container, sourceOrder, endTaxi, "WCS");
+                    // 幂等容错：重复上报时该盒针可能已是 OUTBOUND，标记抛异常不应导致整单回滚卡住，仅记录日志后继续完成
+                    try
+                    {
+                        NeedleService.MarkOutboundComplete(dbcontext.Db, container, sourceOrder, endTaxi, "WCS");
+                    }
+                    catch (Exception needleEx)
+                    {
+                        LOGService.WriteOperateLogF("出库完成-针表标记异常(已忽略):" + needleEx.Message, "出库完成", ip);
+                    }
 
                     dbcontext.Db.Ado.CommitTran();
 
@@ -3005,6 +3081,14 @@ DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE
                 catch (Exception e)
                 {
                     dbcontext.Db.Ado.RollbackTran();
+                    try
+                    {
+                        LOGService.WriteOperateLogF(
+                            string.Format("出库完成失败(已回滚):任务ID={0},盒号={1},源单={2},起始库位={3},目标={4},错误={5}",
+                                id, container, sourceOrder, startTaxi, endTaxi, e.Message),
+                            "出库完成", ip);
+                    }
+                    catch { }
                     reslutJson = new ReslutJson()
                     {
                         success = false,
@@ -3476,7 +3560,7 @@ DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE
                     {
                         //获取最早出库任务，优先级，创建时间
                         sql = @"
-					SELECT  ID,CONTAINER,PRIORITY,STARTTAXI,ENDTAXI,TYPE,ORDERINFO
+					SELECT  ID,CONTAINER,PRIORITY,STARTTAXI,ENDTAXI,TYPE,ORDERINFO,SKUSEQ
 	                    FROM wms_stocker_task WHERE TYPE=2 AND STATE=0 AND (
                             ORDERINFO IS NULL
                             OR ORDERINFO = ''
@@ -3489,7 +3573,7 @@ DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE
                     {
                         //获取最早出库任务，优先级，创建时间
                         sql = @"
-					SELECT  ID,CONTAINER,PRIORITY,STARTTAXI,ENDTAXI,TYPE,ORDERINFO
+					SELECT  ID,CONTAINER,PRIORITY,STARTTAXI,ENDTAXI,TYPE,ORDERINFO,SKUSEQ
 	FROM wms_stocker_task WHERE TYPE=2 AND (
         ORDERINFO IS NULL
         OR ORDERINFO = ''
@@ -3502,7 +3586,7 @@ DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE
                     {
                         //获取最早出库任务，优先级，创建时间
                         sql = @"
-					SELECT  ID,CONTAINER,PRIORITY,STARTTAXI,ENDTAXI,TYPE,ORDERINFO
+					SELECT  ID,CONTAINER,PRIORITY,STARTTAXI,ENDTAXI,TYPE,ORDERINFO,SKUSEQ
 	FROM wms_stocker_task WHERE TYPE=2 AND (
         ORDERINFO IS NULL
         OR ORDERINFO = ''
@@ -3514,7 +3598,7 @@ DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE
                     else
                     {
                         sql = @"
-					SELECT  ID,CONTAINER,PRIORITY,STARTTAXI,ENDTAXI,TYPE,ORDERINFO
+					SELECT  ID,CONTAINER,PRIORITY,STARTTAXI,ENDTAXI,TYPE,ORDERINFO,SKUSEQ
 	FROM wms_stocker_task WHERE TYPE=2 AND (
         ORDERINFO IS NULL
         OR ORDERINFO = ''
@@ -3541,14 +3625,44 @@ DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE
                         sql = @"
 				UPDATE wms_stocker_task SET STATE=1,STARTTIME=sysdate()  WHERE ID=@ID AND STATE=0
 				";
+                        dbcontext.Db.Ado.BeginTran();
                         int a = dbcontext.Db.Ado.ExecuteCommand(sql, new List<SugarParameter>() {
-
                                          new SugarParameter("@ID",id)
                                     });
 
                         if (a > 0)
                         {
+                            string orderIdFromTask;
+                            string specFromTask;
+                            int setsFromTask;
+                            int skuSeqFromTask;
+                            if (TryParseSmallDrillOrderInfo(orderInfo, out orderIdFromTask, out specFromTask, out setsFromTask, out skuSeqFromTask))
+                            {
+                                int headerClaimed = dbcontext.Db.Ado.ExecuteCommand(@"
+UPDATE wms_bill_putoutheader
+SET QUESTFLAG=1, QUESTTIME=NOW(), LASTEDITOR='WCS', LASTEDITTIME=NOW()
+WHERE ORDERID=@ORDERID AND SKUSEQ=@SKUSEQ AND CONTAINER=@CONTAINER
+  AND TARGET='1002' AND IFNULL(REMARK,'') LIKE '%组盘出库%'
+  AND STATE=0 AND IFNULL(QUESTFLAG,0)=0",
+                                    new List<SugarParameter>
+                                    {
+                                        new SugarParameter("@ORDERID", orderIdFromTask),
+                                        new SugarParameter("@SKUSEQ", skuSeqFromTask),
+                                        new SugarParameter("@CONTAINER", container)
+                                    });
+                                if (headerClaimed != 1)
+                                {
+                                    dbcontext.Db.Ado.RollbackTran();
+                                    reslutJson = new ReslutJson
+                                    {
+                                        success = false,
+                                        msg = "小钻出库单状态已变化或已标记下发，未能同步 QUESTFLAG，任务领取已撤销"
+                                    };
+                                    return reslutJson;
+                                }
+                            }
 
+                            dbcontext.Db.Ado.CommitTran();
                             reslutJson = new ReslutJson()
                             {
                                 success = true,
@@ -3567,6 +3681,15 @@ DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE
                                 }
                             };
 
+                        }
+                        else
+                        {
+                            dbcontext.Db.Ado.RollbackTran();
+                            reslutJson = new ReslutJson
+                            {
+                                success = false,
+                                msg = "任务已被其他请求领取，请重新获取"
+                            };
                         }
                     }
                     else
@@ -7502,7 +7625,7 @@ WHERE  a.ZONECODE=@ZONECODE  and  (a.CONTAINER=@CONTAINER  or @CONTAINER='')   a
 
                 #region 1. 查询绑定物料
                 string sql = @"
-            SELECT a.CONTAINER, b.ITEMCODE
+            SELECT a.CONTAINER, b.ITEMCODE, a.REMARK
             FROM wms_bill_putinbindingheader a
             INNER JOIN wms_bill_putinbindingbody b ON a.ID = b.HEADERID
             WHERE a.CONTAINER = @CONTAINER AND a.STATE < 1
@@ -7524,93 +7647,142 @@ WHERE  a.ZONECODE=@ZONECODE  and  (a.CONTAINER=@CONTAINER  or @CONTAINER='')   a
                 }
 
                 string itemCode = glist.Rows[0]["ITEMCODE"]?.ToString();
+                string existingRemark = glist.Rows[0]["REMARK"]?.ToString() ?? string.Empty;
                 #endregion
 
-                #region 2. 统一巷道分配（空库位>=20优先，空位多的优先，同规格集中为辅）
-                const int minPreferredEmptyLocations = 20;
-                sql = @"
-            SELECT
-                L.TUNNELNUM,
-                L.empty_cnt,
-                IFNULL(S.same_sku_cnt, 0) AS same_sku_cnt
-            FROM (
-                SELECT TUNNELNUM, COUNT(*) AS empty_cnt
-                FROM wms_base_location
-                WHERE ENABLED = 1 AND ISAVIALABLE = 1
-                GROUP BY TUNNELNUM
-                HAVING COUNT(*) > 0
-            ) L
-            LEFT JOIN (
-                SELECT TUNNELNUM, COUNT(*) AS same_sku_cnt
-                FROM wms_base_location
-                WHERE ENABLED = 1 AND SOURCEORDER = @ITEMCODE
-                GROUP BY TUNNELNUM
-            ) S ON S.TUNNELNUM = L.TUNNELNUM
-            ORDER BY
-                CASE WHEN L.empty_cnt >= @MIN_EMPTY THEN 1 ELSE 0 END DESC,
-                L.empty_cnt DESC,
-                IFNULL(S.same_sku_cnt, 0) ASC,
-                RAND()
-            LIMIT 1";
-
-                var laneList = dbcontext.Db.Ado.GetDataTable(sql, new List<SugarParameter>
+                #region 1.1 幂等：已分配过巷道且该巷道仍可用，直接沿用，不重复占用待入库计数
+                int assignedLane = ParseAssignedLane(existingRemark);
+                if (assignedLane > 0)
                 {
-                    new SugarParameter("@ITEMCODE", itemCode),
-                    new SugarParameter("@MIN_EMPTY", minPreferredEmptyLocations)
-                });
+                    var dev = FindDevice(assignedLane);
+                    int empty = LaneEmptyCount(assignedLane);
+                    int pending = dev == null ? 0 : dev.PendingIn;
+                    int limit = dev == null ? 0 : dev.Limit;
+
+                    if (dev != null && dev.EnabledCount >= 0
+                        && (limit <= 0 || pending < limit)
+                        && empty - pending >= 0)
+                    {
+                        string sitenoKeep = dev.SiteNo;
+                        reslutJson = new ReslutJson
+                        {
+                            success = true,
+                            msg = "巷道分配成功(沿用原巷道)",
+                            data = new Dictionary<string, string> { { "laneone", sitenoKeep } }
+                        };
+                        LOGService.WriteWcsRequestLog(context, json, $"巷道分配成功(沿用): {sitenoKeep}", "入库分配巷道");
+                        return reslutJson;
+                    }
+
+                    // 原巷道已不可用：撤销该托盘的待入库占用，清除标记，重新分巷
+                    DecrementLanePendingIn(assignedLane);
+                    ClearLaneRemark(barcodeone, assignedLane);
+                }
                 #endregion
 
-                #region 3. 巷道选择
+                #region 2. 读各巷道负荷（设备待入库数/上限/站台号；库位空位；该规格库存）
+                const int MaxAttempt = 8;
+                var devices = LoadLaneDevices();                       // Lane, PendingIn, Limit, SiteNo
+                var emptyMap = LoadLaneEmptyCounts();                  // lane -> 可用空位数
+                var skuStockMap = LoadLaneSkuStocks(itemCode);         // lane -> 该规格当前库存
+                #endregion
 
-                string lane1 = "-1";
-                string laneLogDetail = string.Empty;
-                if (laneList != null && laneList.Rows.Count > 0)
+                #region 3. 均衡分巷：待入库最少那一档 -> 该规格库存少 -> 逐规格轮转
+                int? pickedLane = null;
+                var excluded = new HashSet<int>();
+
+                for (int attempt = 0; attempt < MaxAttempt; attempt++)
                 {
-                    var row = laneList.Rows[0];
-                    lane1 = row["TUNNELNUM"]?.ToString() ?? "-1";
-                    int emptyCnt = Convert.ToInt32(row["empty_cnt"]);
-                    int sameSkuCnt = Convert.ToInt32(row["same_sku_cnt"]);
-                    string tier = emptyCnt >= minPreferredEmptyLocations ? "A级(>=20)" : "B级(<20兜底)";
-                    laneLogDetail = string.Format("TUNNELNUM={0}, empty_cnt={1}, same_sku_cnt={2}, tier={3}",
-                        lane1, emptyCnt, sameSkuCnt, tier);
+                    var eligible = new List<int>();
+                    foreach (var dev in devices)
+                    {
+                        if (excluded.Contains(dev.Lane)) continue;
+
+                        int pending = dev.PendingIn;
+                        int limit = dev.Limit <= 0 ? int.MaxValue : dev.Limit;
+                        int empty = emptyMap.TryGetValue(dev.Lane, out var e) ? e : 0;
+
+                        if (empty <= 0) continue;                        // 该巷无可用货位
+                        if (pending >= limit) continue;                  // 已达待入库上限，不再分入
+                        if (empty - pending <= 0) continue;              // 剩余空位要扣掉在途待入库，避免“满了还往里排”
+
+                        eligible.Add(dev.Lane);
+                    }
+
+                    if (eligible.Count == 0)
+                    {
+                        pickedLane = null;
+                        break;
+                    }
+
+                    int minPending = eligible.Min(l => devices.First(d => d.Lane == l).PendingIn);
+                    var balanced = eligible
+                        .Where(l => devices.First(d => d.Lane == l).PendingIn == minPending)
+                        .OrderBy(l => skuStockMap.TryGetValue(l, out var s) ? s : 0)
+                        .ThenBy(l => l)
+                        .ToList();
+
+                    var pick = PickRotatedLane(balanced, itemCode);
+                    if (pick == null)
+                    {
+                        pickedLane = null;
+                        break;
+                    }
+
+                    int pickLane = pick.Value;
+                    var pickDev = devices.First(d => d.Lane == pickLane);
+                    int pickLimit = pickDev.Limit <= 0 ? int.MaxValue : pickDev.Limit;
+                    int pickEmpty = emptyMap.TryGetValue(pickLane, out var pe) ? pe : 0;
+
+                    if (TryReserveLaneSlot(pickLane, pickLimit, pickEmpty))
+                    {
+                        pickedLane = pickLane;
+                        break;
+                    }
+
+                    // 原子占名额被拒（并发/上限/空位不足），换巷重试
+                    excluded.Add(pickLane);
+                }
+                #endregion
+
+                #region 4. 返回结果
+                if (pickedLane == null)
+                {
+                    reslutJson = new ReslutJson
+                    {
+                        success = true,
+                        msg = "各巷道待入库已达上限或空闲库位不足，请稍后重试",
+                        data = new Dictionary<string, string> { { "laneone", "-1" } }
+                    };
+                    LOGService.WriteWcsRequestLog(context, json, reslutJson.msg, "入库分配巷道");
+                    return reslutJson;
                 }
 
-                #endregion
+                string siteno = devices.First(d => d.Lane == pickedLane.Value).SiteNo;
 
-                #region 4. 巷道映射（避免 if-else）
+                // 标记本托盘已分配巷道（幂等依据，写入 REMARK）
+                MarkLaneRemark(barcodeone, pickedLane.Value);
 
-                var laneMap = new Dictionary<string, string>
-        {
-            { "1", "1001" },
-            { "2", "1002" },
-            { "3", "1003" },
-            { "4", "1004" }
-        };
-
-                if (laneMap.ContainsKey(lane1))
-                    lane1 = laneMap[lane1];
-
-                #endregion
-
-                #region 5. 返回结果
+                int pendingAfter = devices.First(d => d.Lane == pickedLane.Value).PendingIn + 1;
+                int limitAfter = devices.First(d => d.Lane == pickedLane.Value).Limit;
+                int emptyAfter = emptyMap.TryGetValue(pickedLane.Value, out var ea) ? ea : 0;
+                int skuStockAfter = skuStockMap.TryGetValue(pickedLane.Value, out var ss) ? ss : 0;
+                string laneLogDetail = string.Format(
+                    "LANE={0}, SITENO={1}, pending={2}/{3}, empty={4}, sku_stock={5}",
+                    pickedLane.Value, siteno, pendingAfter, limitAfter, emptyAfter, skuStockAfter);
 
                 reslutJson = new ReslutJson
                 {
                     success = true,
                     msg = "WCS请求成功!",
                     data = new Dictionary<string, string>
-            {
-                { "laneone", lane1 }
-            }
+                    {
+                        { "laneone", siteno }
+                    }
                 };
 
-                string logMsg = string.IsNullOrEmpty(laneLogDetail)
-                    ? "巷道分配成功：" + lane1
-                    : "巷道分配成功：" + lane1 + "，" + laneLogDetail;
-                LOGService.WriteWcsRequestLog(context, json, logMsg, "入库分配巷道");
-
+                LOGService.WriteWcsRequestLog(context, json, "巷道分配成功：" + siteno + "，" + laneLogDetail, "入库分配巷道");
                 return reslutJson;
-
                 #endregion
             }
             catch (Exception ex)
@@ -7624,6 +7796,206 @@ WHERE  a.ZONECODE=@ZONECODE  and  (a.CONTAINER=@CONTAINER  or @CONTAINER='')   a
                 };
             }
         }
+        #region 巷道均衡私有方法（借鉴十厂 JCWMS 入库负荷均衡，四厂保留入库均衡部分）
+
+        // 逐规格轮转游标，避免“每次都砸编号最小的巷道”
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> SkuLaneRoundRobin
+            = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+
+        private sealed class LaneDevice
+        {
+            public int Lane;
+            public int PendingIn;
+            public int Limit;
+            public string SiteNo;
+            public int EnabledCount;
+        }
+
+        private List<LaneDevice> LoadLaneDevices()
+        {
+            var list = new List<LaneDevice>();
+            var dt = dbcontext.Db.Ado.GetDataTable(
+                @"SELECT DEVICECODE, PENDINGINCOUNT, PENDINGINLIMIT, SITENO
+                  FROM wms_base_device
+                  WHERE DEVICETYPE = 'LANE' AND ENABLED = 1
+                  ORDER BY SORTNO", new List<SugarParameter>());
+            if (dt != null)
+            {
+                foreach (DataRow row in dt.Rows)
+                {
+                    if (!int.TryParse(row["DEVICECODE"]?.ToString(), out var lane)) continue;
+                    list.Add(new LaneDevice
+                    {
+                        Lane = lane,
+                        PendingIn = Convert.ToInt32(row["PENDINGINCOUNT"]),
+                        Limit = Convert.ToInt32(row["PENDINGINLIMIT"]),
+                        SiteNo = row["SITENO"]?.ToString(),
+                        EnabledCount = 0
+                    });
+                }
+            }
+            return list;
+        }
+
+        private Dictionary<int, int> LoadLaneEmptyCounts()
+        {
+            var map = new Dictionary<int, int>();
+            var dt = dbcontext.Db.Ado.GetDataTable(
+                @"SELECT TUNNELNUM, COUNT(*) AS cnt
+                  FROM wms_base_location
+                  WHERE TYPE = 'ST' AND ENABLED = 1 AND ISAVIALABLE = 1
+                  GROUP BY TUNNELNUM", new List<SugarParameter>());
+            if (dt != null)
+            {
+                foreach (DataRow row in dt.Rows)
+                {
+                    if (int.TryParse(row["TUNNELNUM"]?.ToString(), out var lane))
+                        map[lane] = Convert.ToInt32(row["cnt"]);
+                }
+            }
+            return map;
+        }
+
+        private Dictionary<int, int> LoadLaneSkuStocks(string itemCode)
+        {
+            var map = new Dictionary<int, int>();
+            if (string.IsNullOrEmpty(itemCode)) return map;
+
+            var dt = dbcontext.Db.Ado.GetDataTable(
+                @"SELECT TUNNELNUM, COUNT(*) AS cnt
+                  FROM wms_base_location
+                  WHERE TYPE = 'ST' AND ENABLED = 1
+                    AND IFNULL(CONTAINER, '') <> '' AND SOURCEORDER = @ITEMCODE
+                  GROUP BY TUNNELNUM",
+                new List<SugarParameter> { new SugarParameter("@ITEMCODE", itemCode) });
+            if (dt != null)
+            {
+                foreach (DataRow row in dt.Rows)
+                {
+                    if (int.TryParse(row["TUNNELNUM"]?.ToString(), out var lane))
+                        map[lane] = Convert.ToInt32(row["cnt"]);
+                }
+            }
+            return map;
+        }
+
+        private LaneDevice FindDevice(int lane)
+        {
+            return LoadLaneDevices().FirstOrDefault(d => d.Lane == lane);
+        }
+
+        private int LaneEmptyCount(int lane)
+        {
+            return LoadLaneEmptyCounts().TryGetValue(lane, out var v) ? v : 0;
+        }
+
+        /// <summary>
+        /// 原子占用一个“待入库名额”：仅当 待入库+1 不超上限 且 不超过该巷道实时空位数 时自增。
+        /// 单条 UPDATE 在设备行上串行，并发时后到的语句会读到最新 PENDINGINCOUNT 再判定，
+        /// 因此待入库不会超过该巷道当前空位；受影响行数为 0 表示被拒。
+        /// </summary>
+        private bool TryReserveLaneSlot(int lane, int maxPendingIn, int emptyCnt)
+        {
+            const string sql = @"
+UPDATE wms_base_device
+SET PENDINGINCOUNT = PENDINGINCOUNT + 1, LASTEDITTIME = NOW()
+WHERE DEVICETYPE = 'LANE' AND DEVICECODE = @code
+  AND (@maxLimit <= 0 OR PENDINGINCOUNT + 1 <= @maxLimit)
+  AND PENDINGINCOUNT < @emptyCnt";
+            return dbcontext.Db.Ado.ExecuteCommand(sql, new List<SugarParameter>
+            {
+                new SugarParameter("@code", lane.ToString()),
+                new SugarParameter("@maxLimit", maxPendingIn),
+                new SugarParameter("@emptyCnt", emptyCnt)
+            }) > 0;
+        }
+
+        /// <summary>释放一个待入库名额（入库任务锁位/建任务后、或异常/重新分巷时调用）。</summary>
+        private void DecrementLanePendingIn(int lane)
+        {
+            const string sql = @"
+UPDATE wms_base_device
+SET PENDINGINCOUNT = GREATEST(PENDINGINCOUNT - 1, 0), LASTEDITTIME = NOW()
+WHERE DEVICETYPE = 'LANE' AND DEVICECODE = @code";
+            dbcontext.Db.Ado.ExecuteCommand(sql, new List<SugarParameter>
+            {
+                new SugarParameter("@code", lane.ToString())
+            });
+        }
+
+        /// <summary>
+        /// 根据入库任务（TYPE=1）的终点库位反查所属巷道号（TUNNELNUM），用于异常时释放待入库名额。
+        /// </summary>
+        private int ResolveTaskLane(string taskId)
+        {
+            var dt = dbcontext.Db.Ado.GetDataTable(
+                @"SELECT bl.TUNNELNUM
+                  FROM wms_stocker_task s
+                  INNER JOIN wms_base_location bl
+                    ON bl.LOCATIONCODE = s.ENDTAXI AND bl.ZONECODE = s.ZONECODE
+                  WHERE s.ID = @ID AND s.TYPE = 1
+                  LIMIT 1",
+                new List<SugarParameter> { new SugarParameter("@ID", taskId) });
+            if (dt != null && dt.Rows.Count > 0
+                && int.TryParse(dt.Rows[0]["TUNNELNUM"]?.ToString(), out var lane))
+                return lane;
+            return 0;
+        }
+
+        /// <summary>把本托盘已分配的巷道写入入库绑定 REMARK，作为 LYgetlane 幂等依据。</summary>
+        private void MarkLaneRemark(string barcode, int lane)
+        {
+            const string sql = @"
+UPDATE wms_bill_putinbindingheader
+SET REMARK = CONCAT(IFNULL(REMARK, ''), '|LANE:', @lane)
+WHERE CONTAINER = @barcode AND STATE < 1
+  AND IFNULL(REMARK, '') NOT LIKE CONCAT('%|LANE:', @lane, '%')";
+            dbcontext.Db.Ado.ExecuteCommand(sql, new List<SugarParameter>
+            {
+                new SugarParameter("@lane", lane),
+                new SugarParameter("@barcode", barcode)
+            });
+        }
+
+        private void ClearLaneRemark(string barcode, int lane)
+        {
+            const string sql = @"
+UPDATE wms_bill_putinbindingheader
+SET REMARK = REPLACE(IFNULL(REMARK, ''), CONCAT('|LANE:', @lane), '')
+WHERE CONTAINER = @barcode AND STATE < 1";
+            dbcontext.Db.Ado.ExecuteCommand(sql, new List<SugarParameter>
+            {
+                new SugarParameter("@lane", lane),
+                new SugarParameter("@barcode", barcode)
+            });
+        }
+
+        /// <summary>从 REMARK 里解析已分配的巷道号，如 "...|LANE:2" 返回 2，否则返回 0。</summary>
+        private int ParseAssignedLane(string remark)
+        {
+            if (string.IsNullOrWhiteSpace(remark)) return 0;
+            const string prefix = "|LANE:";
+            var index = remark.IndexOf(prefix, StringComparison.OrdinalIgnoreCase);
+            if (index < 0) return 0;
+            var start = index + prefix.Length;
+            var end = start;
+            while (end < remark.Length && char.IsDigit(remark[end])) end++;
+            return int.TryParse(remark.Substring(start, end - start), out var lane) ? lane : 0;
+        }
+
+        /// <summary>逐规格轮转：同“待入库最少档”的巷道内按规格循环选取，避免恒砸编号最小的巷道。</summary>
+        private static int? PickRotatedLane(List<int> lanes, string itemCode)
+        {
+            if (lanes == null || lanes.Count == 0) return null;
+            var sorted = lanes.OrderBy(l => l).ToList();
+            if (sorted.Count == 1) return sorted[0];
+            var key = string.IsNullOrEmpty(itemCode) ? "_" : itemCode;
+            var seq = SkuLaneRoundRobin.AddOrUpdate(key, 0, (_, v) => v + 1);
+            return sorted[Math.Abs(seq) % sorted.Count];
+        }
+
+        #endregion
+
         ///// <summary>
         ///// 请求获取巷道
         ///// </summary>
@@ -8543,12 +8915,12 @@ LIMIT {quantity}";
                 }
                 List<QRCodeList> qRCodeLists = new List<QRCodeList>();
                 #endregion
-                //查询是否有未完成的小钻出库任务，如果有则把出库任务设为预取模式，避免堆垛机任务阻塞
-                string sql = @"SELECT * FROM wms_stocker_task WHERE TYPE = '2' AND ENDTAXI='1002' AND STATE <=2";
-                bool hasPendingTasks = dbcontext.Db.Ado.GetDataTable(sql, new List<SugarParameter>()).Rows.Count > 0;
-                if (hasPendingTasks)
+                // 是否有其它“正在执行”的工单（主表权威；PRE_FETCH 等待不算，ABNORMAL 占用单活）
+                var workOrderState = new SmallDrillWorkOrderStateService(dbcontext.Db);
+                bool hasOtherRunning = workOrderState.HasOtherRunning(orderId);
+                if (hasOtherRunning)
                 {
-                    LOGService.WriteWcsRequestLog(context, json, "存在未完成的小钻出库任务，此工单设为等待状态，等待上一工单完成", "备刀向WMS请求小钻出库");
+                    LOGService.WriteWcsRequestLog(context, json, "存在正在执行的小钻工单，此工单设为等待状态，等待上一工单完成", "备刀向WMS请求小钻出库");
                 }
 
 
@@ -8608,7 +8980,7 @@ LIMIT {quantity}";
                 SOURCEORDER,PRIORITY,STATE,CREATETIME,CREATOR,LASTEDITOR,LASTEDITTIME,SKUSEQ,TASKMODE,ORDERINFO,WORKNAME)
                 VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,@PRIORITY,0,SYSDATE(),'WMS','WMS',SYSDATE(),
                 @SEQ,@MODE,@ORDERINFO,@WORKNAME)";
-                        string mode = (skuSeq == 1 && !hasPendingTasks) ? "NORMAL" : "PRE_FETCH";
+                        string mode = (skuSeq == 1 && !hasOtherRunning) ? "NORMAL" : "PRE_FETCH";
                         dbcontext.Db.Ado.ExecuteCommand(taskSql, new List<SugarParameter>(){
                                 new SugarParameter("@ID",taskId),
                                 new SugarParameter("@CODE",taskId),
@@ -8634,6 +9006,19 @@ LIMIT {quantity}";
                     skuSeq++;
                 }
                 #endregion
+
+                // 同步工单主表：无其它执行中工单则自动开始，否则等待；并刷新需求盒数
+                bool dispatchedActive = workOrderState.EnsureOnDispatch(orderId, workname, 0, !hasOtherRunning);
+                if (!dispatchedActive && !hasOtherRunning)
+                {
+                    // 预期自动开始但被并发降级为等待：把首规格等待中的任务回退为预取，保持任务与主表一致
+                    dbcontext.Db.Ado.ExecuteCommand(
+                        @"UPDATE wms_stocker_task SET TASKMODE='PRE_FETCH'
+WHERE TYPE=2 AND ENDTAXI='1002' AND SKUSEQ=1 AND STATE=0
+  AND ORDERINFO LIKE CONCAT(@o, '-%')",
+                        new SugarParameter("@o", orderId));
+                }
+                workOrderState.RefreshProgress(orderId);
 
                 dbcontext.Db.Ado.CommitTran();
                 reslutJson = new ReslutKnifeJson()
@@ -9636,15 +10021,17 @@ VALUES
             out int candidateCount,
             out JArray taskEvaluations)
         {
+            // 候选仅取本次请求完整 orderInfo 的任务（精确匹配），不再把其他工单/规格的任务带进诊断与计数
             var candidates = servicetask.Query(s =>
                 s.SKUSEQ == skuSeq
                 && s.STATE >= 0
-                && s.STATE <= 2).ToList();
+                && s.STATE <= 2
+                && s.ORDERINFO == orderInfo).ToList();
             candidateCount = candidates.Count;
             taskEvaluations = new JArray(candidates.Select(t => BuildPackingQtyTaskEval(t, orderId, orderInfo, skuSeq)));
 
             return candidates
-                .Where(t => IsSmallDrillPackingTask(t, orderId, orderInfo, skuSeq))
+                .Where(t => IsSmallDrillPackingTask(t, orderId, orderInfo, skuSeq, exactOrderInfo: true))
                 .ToList();
         }
 
@@ -9654,15 +10041,13 @@ VALUES
             string endTaxi = (task.ENDTAXI ?? string.Empty).Trim();
             orderId = (orderId ?? string.Empty).Trim();
             orderInfo = (orderInfo ?? string.Empty).Trim();
-            string orderPrefix = orderId + "-";
-
             bool typeOk = task.TYPE == 2;
             bool endTaxiOk = string.Equals(endTaxi, "1002", StringComparison.Ordinal);
             bool stateOk = task.STATE >= 0 && task.STATE <= 2;
             bool skuOk = skuSeq <= 0 || task.SKUSEQ == skuSeq;
+            // 计数实际口径：完整 orderInfo 精确相等（含规格/组数），不再接受同工单前缀宽松匹配
             bool orderInfoOk = orderInfoValue.Length > 0
-                && (string.Equals(orderInfoValue, orderInfo, StringComparison.OrdinalIgnoreCase)
-                    || orderInfoValue.StartsWith(orderPrefix, StringComparison.Ordinal));
+                && string.Equals(orderInfoValue, orderInfo, StringComparison.OrdinalIgnoreCase);
             bool matched = typeOk && endTaxiOk && stateOk && skuOk && orderInfoOk;
 
             return new JObject
@@ -9683,7 +10068,7 @@ VALUES
             };
         }
 
-        private static bool IsSmallDrillPackingTask(wms_stocker_task task, string orderId, string orderInfo, int skuSeq)
+        private static bool IsSmallDrillPackingTask(wms_stocker_task task, string orderId, string orderInfo, int skuSeq, bool exactOrderInfo = false)
         {
             if (task == null || task.TYPE != 2)
             {
@@ -9706,7 +10091,17 @@ VALUES
             orderInfo = (orderInfo ?? string.Empty).Trim();
             string orderPrefix = orderId + "-";
 
-            if (string.Equals(orderInfoValue, orderInfo, StringComparison.OrdinalIgnoreCase))
+            bool orderInfoExact = orderInfo.Length > 0
+                && string.Equals(orderInfoValue, orderInfo, StringComparison.OrdinalIgnoreCase);
+
+            if (exactOrderInfo)
+            {
+                // 实际计数口径：必须完整 orderInfo 精确相等（含规格/组数），
+                // 避免同工单、同 SKUSEQ 但不同规格/组数的任务被误计入 remaining / plating。
+                return orderInfoExact && (skuSeq <= 0 || task.SKUSEQ == skuSeq);
+            }
+
+            if (orderInfoExact)
             {
                 return true;
             }
@@ -9896,6 +10291,7 @@ VALUES
             try
             {
                 #region
+                var workOrderState = new SmallDrillWorkOrderStateService(dbcontext.Db);
                 var headersToUpdate = serviceputoutheader.Query(s =>
                     s.ORDERID == orderId
                     && containerList.Contains(s.CONTAINER)
@@ -9919,6 +10315,7 @@ VALUES
                     header.LASTEDITOR = "WCS";
                     serviceputoutheader.Update(header);
                 });
+                workOrderState.RefreshProgress(orderId);
 
                 var packingTasks = FindPackingTasksForComplete(orderId, orderInfo, skuseq, containerList, headersToUpdate, steps);
                 string workname = packingTasks.Select(t => t.WORKNAME).FirstOrDefault(w => !string.IsNullOrWhiteSpace(w)) ?? orderId;
@@ -9945,9 +10342,11 @@ VALUES
                     servicetask.Update(task);
                 });
 
-                // 按工单+规格序号统计整规格是否装完；已标记异常(state=5)的托盘不参与计算
+                // 按工单+规格序号统计整规格是否装完；异常(state=5)与换料补配行均不计入需求，避免补配行撑大 headercount 导致卡单
                 List<wms_bill_putoutheader> headerList = serviceputoutheader.Query(s => s.ORDERID == orderId && s.SKUSEQ == skuseq && s.TARGET == "1002").ToList();
-                List<wms_bill_putoutheader> effectiveHeaders = headerList.Where(h => h.STATE != 5).ToList();
+                List<wms_bill_putoutheader> effectiveHeaders = headerList.Where(h => h.STATE != 5
+                    && !IsReplacementRemark(h.REMARK)
+                    && !IsWcsCompletedPackingExcludedRemark(h.REMARK)).ToList();
                 int headercount = effectiveHeaders.Count;
                 int taskCount = effectiveHeaders.Count(h => h.STATE == 3);
                 bool allSpecDone = headercount == 0 || taskCount == headercount;
@@ -10006,8 +10405,10 @@ VALUES
                         advanceStep["action"] = "activateNextSpec";
                         advanceStep["pendingNextSpecTasksBefore"] = pendingNextSpecTaskList.Count;
 
+                        workOrderState.SetCurrentSkuSeq(orderId, nextSkuSeq, "WCS");
                         int activatedNextSpecCount = ActivatePendingTasksToNormal(orderId, nextSkuSeq);
                         advanceStep["activatedNextSpecTasksAfter"] = activatedNextSpecCount;
+                        workOrderState.SyncRunningSubState(orderId);
                     }
                     else
                     {
@@ -10039,8 +10440,20 @@ VALUES
                                 ["orderId"] = ExtractOrderIdFromOrderInfo(t.ORDERINFO)
                             }));
 
-                        int activatedNextOrderCount = ActivateNextWorkOrderTasks(orderId);
-                        advanceStep["activatedNextOrderTasksAfter"] = activatedNextOrderCount;
+                        // 仍有待换料异常（无在途任务）时转 ABNORMAL，等待调度页换料，不自动结案/切换下一工单
+                        workOrderState.SyncRunningSubState(orderId);
+                        var woNow = workOrderState.GetByOrderId(orderId);
+                        if (woNow != null && string.Equals(woNow.STATUS, SmallDrillWorkOrderStateService.StatusAbnormal, StringComparison.OrdinalIgnoreCase))
+                        {
+                            advanceStep["action"] = "holdAbnormal";
+                        }
+                        else
+                        {
+                            // 整单最后一个规格完成：先释放单活，再自动切换下一工单
+                            workOrderState.Complete(orderId, "WCS");
+                            int activatedNextOrderCount = ActivateNextWorkOrderTasks(orderId);
+                            advanceStep["activatedNextOrderTasksAfter"] = activatedNextOrderCount;
+                        }
                     }
                 }
                 else
@@ -10146,6 +10559,17 @@ VALUES
             return string.Equals((task.TASKMODE ?? string.Empty).Trim(), "PRE_FETCH", StringComparison.OrdinalIgnoreCase);
         }
 
+        private static bool IsReplacementRemark(string remark)
+        {
+            return !string.IsNullOrEmpty(remark) && remark.IndexOf("换料补配", StringComparison.Ordinal) >= 0;
+        }
+
+        private static bool IsWcsCompletedPackingExcludedRemark(string remark)
+        {
+            return !string.IsNullOrEmpty(remark)
+                && remark.IndexOf("已完成出库|人工确认取消当前规格", StringComparison.Ordinal) >= 0;
+        }
+
         private int ActivateNextWorkOrderTasks(string currentOrderId, string editor = "WCS")
         {
             currentOrderId = (currentOrderId ?? string.Empty).Trim();
@@ -10170,6 +10594,19 @@ VALUES
             if (string.IsNullOrWhiteSpace(nextOrderId))
             {
                 return 0;
+            }
+
+            var state = new SmallDrillWorkOrderStateService(dbcontext.Db);
+            var wo = state.GetByOrderId(nextOrderId);
+            if (wo != null)
+            {
+                // 已有主表行：仅当其为 WAITING 且无其它执行中工单时才能激活（单活由 uk_active 兜底）
+                if (!state.TryActivate(nextOrderId, 1, editor)) return 0;
+            }
+            else
+            {
+                // 历史工单无主表行：补建主表并进入执行（兼容未回填数据）
+                state.EnsureOnDispatch(nextOrderId, nextOrderId, 0, true);
             }
 
             return ActivatePendingTasksToNormal(nextOrderId, 1, editor);
@@ -10882,6 +11319,11 @@ VALUES
             });
             if (rows > 0)
             {
+                // 任务已标异常：若该任务对应有巷道，释放其待入库占用
+                int laneForTask = ResolveTaskLane(id);
+                if (laneForTask > 0)
+                    DecrementLanePendingIn(laneForTask);
+
                 reslutJson.success = true;
                 reslutJson.msg = "任务状态更新为异常";
             }
@@ -11228,6 +11670,9 @@ VALUES
                 new SugarParameter("@ZONECODE", "101"),
                 new SugarParameter("@SOURCEORDER", ITEMCODE)
             });
+
+                    // 该盘已锁位建任务，离开入口线：巷道待入库数-1
+                    DecrementLanePendingIn(tune);
 
                     // 提交事务
                     CloseTransaction(true);

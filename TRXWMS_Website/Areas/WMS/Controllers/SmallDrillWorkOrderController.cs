@@ -35,6 +35,26 @@ namespace TRXWMS_Website.Areas.WMS.Controllers
             return View();
         }
 
+        public ActionResult History()
+        {
+            return View();
+        }
+
+        public ActionResult GetHistoryWorkOrders(int page = 1, int limit = 20, int historyDays = 30,
+            string startDate = null, string endDate = null, string status = null)
+        {
+            var data = _workOrderService.GetHistoryWorkOrders(page, limit, historyDays, startDate, endDate, status);
+            return JsonData(new { success = true, data = data });
+        }
+
+        public ActionResult GetHistoryWorkOrderDetails(string orderId)
+        {
+            var data = _workOrderService.GetHistoryWorkOrderDetails(orderId);
+            return data == null
+                ? JsonData(new { success = false, msg = "历史工单不存在" })
+                : JsonData(new { success = true, data = data });
+        }
+
         public ActionResult SpecDetail(string orderId, int skuSeq)
         {
             ViewBag.OrderId = orderId;
@@ -55,11 +75,11 @@ namespace TRXWMS_Website.Areas.WMS.Controllers
         }
 
         [HttpPost]
-        public ActionResult MarkTrayAbnormal(string orderId, int skuSeq, string container, string reason)
+        public ActionResult MarkTrayAbnormal(string orderId, int skuSeq, string container, string reason, bool forceInTransit = false)
         {
             string editor = HttpContextHelper.GetCurrentUserName();
             string ip = Request?.UserHostAddress ?? string.Empty;
-            SmallDrillWorkOrderActionResult result = _workOrderService.MarkTrayAbnormal(orderId, skuSeq, container, reason, editor, ip);
+            SmallDrillWorkOrderActionResult result = _workOrderService.MarkTrayAbnormal(orderId, skuSeq, container, reason, forceInTransit, editor, ip);
             return Json(new { success = result.Success, msg = result.Message, data = result });
         }
 
@@ -91,11 +111,11 @@ namespace TRXWMS_Website.Areas.WMS.Controllers
         }
 
         [HttpPost]
-        public ActionResult CancelCurrentSpec(string orderId, int skuSeq, string reason)
+        public ActionResult CancelCurrentSpec(string orderId, int skuSeq, string reason, bool confirmWcsCompleted = false)
         {
             string editor = HttpContextHelper.GetCurrentUserName();
             string ip = Request?.UserHostAddress ?? string.Empty;
-            SmallDrillWorkOrderActionResult result = _workOrderService.CancelCurrentSpec(orderId, skuSeq, reason, editor, ip);
+            SmallDrillWorkOrderActionResult result = _workOrderService.CancelCurrentSpec(orderId, skuSeq, reason, confirmWcsCompleted, editor, ip);
             return Json(new { success = result.Success, msg = result.Message, data = result });
         }
 
@@ -115,6 +135,15 @@ namespace TRXWMS_Website.Areas.WMS.Controllers
             string ip = Request?.UserHostAddress ?? string.Empty;
             SmallDrillWorkOrderActionResult result = _workOrderService.ForceCloseWorkOrder(orderId, reason, editor, ip);
             return Json(new { success = result.Success, msg = result.Message, data = result });
+        }
+
+        [HttpPost]
+        public ActionResult DiagnoseStuckOrders(bool dryRun = true)
+        {
+            string editor = HttpContextHelper.GetCurrentUserName();
+            string ip = Request?.UserHostAddress ?? string.Empty;
+            var data = _workOrderService.DiagnoseStuckOrders(dryRun, editor, ip);
+            return Json(new { success = true, msg = data.Message, data = data });
         }
     }
 }

@@ -46,6 +46,19 @@
             border: 1px solid #E64A19 !important;
             color: #fff !important;
         }
+        .layui-btn-warm {
+            background: #FFB800 !important;
+            background-color: #FFB800 !important;
+            border: 1px solid #F2A103 !important;
+            color: #fff !important;
+        }
+        .layui-btn-warm:hover {
+            background: #F2A103 !important;
+            background-color: #F2A103 !important;
+            border-color: #E69100 !important;
+            color: #fff !important;
+            opacity: 1 !important;
+        }
     </style>
 </head>
 <body class="layui-body-content">
@@ -53,15 +66,16 @@
         <div class="layui-card">
             <div class="layui-card-header"><i class="layui-icon layui-icon-list"></i> 小钻工单调度</div>
             <div class="layui-card-body">
-                <div class="layui-form toolbar" style="margin-bottom:10px;">
-                    <div class="layui-inline">
-                        <label class="layui-form-label" style="width:90px;">历史天数</label>
-                        <div class="layui-input-inline" style="width:100px;">
-                            <input type="number" id="historyDays" value="7" min="1" max="30" class="layui-input">
-                        </div>
+                <div class="layui-form toolbar" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;">
+                    <div>
+                        <button class="layui-btn layui-btn-sm layui-btn-normal" id="btnActivateNextOrder"><i class="layui-icon layui-icon-next"></i> 开启下一工单</button>
+                        <a class="layui-btn layui-btn-sm layui-btn-primary" href="/WMS/SmallDrillWorkOrder/History"><i class="layui-icon layui-icon-time"></i> 历史工单</a>
                     </div>
-                    <button class="layui-btn layui-btn-sm" id="btnRefresh"><i class="layui-icon layui-icon-refresh"></i> 刷新</button>
-                    <button class="layui-btn layui-btn-sm layui-btn-normal" id="btnActivateNextOrder"><i class="layui-icon layui-icon-next"></i> 开启下一工单</button>
+                    <div style="text-align:right;">
+                        <button class="layui-btn layui-btn-sm" id="btnRefresh"><i class="layui-icon layui-icon-refresh"></i> 刷新</button>
+                        <button class="layui-btn layui-btn-sm layui-btn-warm" id="btnDiagnoseStuckOrders"><i class="layui-icon layui-icon-search"></i> 诊断工单状态</button>
+                        <button class="layui-btn layui-btn-sm layui-btn-primary" id="btnGuide"><i class="layui-icon layui-icon-help"></i> 操作指南</button>
+                    </div>
                 </div>
 
                 <div class="summary-bar">
@@ -75,9 +89,6 @@
 
                 <div class="section-title">等待中</div>
                 <table id="waitingTable" lay-filter="waitingTable"></table>
-
-                <div class="section-title">历史（只读）</div>
-                <table id="historyTable" lay-filter="historyTable"></table>
             </div>
         </div>
     </div>
@@ -159,9 +170,9 @@
             var layer = layui.layer;
             var $ = layui.$;
             var pageData = null;
-            var tableIds = { active: 'activeTable', waiting: 'waitingTable', history: 'historyTable' };
-            var sectionData = { active: [], waiting: [], history: [] };
-            var expandedState = { active: {}, waiting: {}, history: {} };
+            var tableIds = { active: 'activeTable', waiting: 'waitingTable' };
+            var sectionData = { active: [], waiting: [] };
+            var expandedState = { active: {}, waiting: {} };
 
             function pick(obj, name) {
                 if (!obj) return null;
@@ -240,7 +251,7 @@
 
             function toggleSectionOrder(section, orderId) {
                 expandedState[section][orderId] = !isExpanded(section, orderId);
-                var tpl = section === 'active' ? '#colActionsActive' : (section === 'waiting' ? '#colActionsWaiting' : '#colActionsReadonly');
+                var tpl = section === 'active' ? '#colActionsActive' : '#colActionsWaiting';
                 renderTable(tableIds[section], sectionData[section], tpl, section);
             }
 
@@ -259,7 +270,7 @@
                 layer.open({
                     type: 2,
                     title: readOnly ? '托盘明细（只读）' : '托盘明细 / 换料',
-                    area: ['1200px', '620px'],
+                    area: ['90%', '620px'],
                     content: '/WMS/SmallDrillWorkOrder/SpecDetail?orderId=' + encodeURIComponent(orderId) + '&skuSeq=' + skuSeq,
                     end: function () { loadData(); }
                 });
@@ -288,12 +299,37 @@
                             });
                         });
                     } else if (obj.event === 'cancelSpec' && allowWrite && d.IsSpec) {
-                        layer.prompt({ title: '取消当前规格（将未装盘托盘全部标记异常）', formType: 2, value: '取消当前规格' }, function (reason, idx) {
+                        layer.prompt({ title: '取消当前规格（仅取消未下发 WCS 的托盘）', formType: 2, value: '取消当前规格' }, function (reason, idx) {
                             layer.close(idx);
-                            $.post('/WMS/SmallDrillWorkOrder/CancelCurrentSpec', { orderId: d.OrderId, skuSeq: d.SkuSeq, reason: reason }, function (res) {
-                                layer.msg(res.msg || '');
-                                if (res.success) loadData();
-                            });
+                            function submitCancel(confirmWcsCompleted) {
+                                $.post('/WMS/SmallDrillWorkOrder/CancelCurrentSpec', {
+                                    orderId: d.OrderId,
+                                    skuSeq: d.SkuSeq,
+                                    reason: reason,
+                                    confirmWcsCompleted: confirmWcsCompleted
+                                }, function (res) {
+                                    var action = res && res.data ? res.data : {};
+                                    if (action.requiresConfirmation) {
+                                        var containers = action.wcsCompletedContainers || action.WcsCompletedContainers || [];
+                                        var names = containers.join('、');
+                                        layer.confirm(
+                                            '发现 ' + (action.wcsCompletedCount || action.WcsCompletedCount || containers.length) +
+                                            ' 个已下发 WCS 且已完成出库的盒子' + (names ? '：' + names : '') +
+                                            '。请确认这些盒子已经处理完成。确认后只会从当前规格组盘需求中排除，不会恢复库存或库位。仍在执行的盒子不能跳过。确认继续？',
+                                            { title: '确认在途盒子已处理完成', area: ['560px', 'auto'] },
+                                            function (confirmIdx) {
+                                                layer.close(confirmIdx);
+                                                submitCancel(true);
+                                            });
+                                        return;
+                                    }
+                                    layer.msg((res && res.msg) || '');
+                                    if (res && res.success) loadData();
+                                }).fail(function (xhr) {
+                                    layer.msg('取消请求失败：' + (xhr.status || '') + ' ' + (xhr.statusText || ''));
+                                });
+                            }
+                            submitCancel(false);
                         });
                     } else if (obj.event === 'cancelOrder' && allowWrite && !d.IsSpec) {
                         layer.prompt({ title: '整单取消（将未完成托盘全部标记异常）', formType: 2, value: '整单取消' }, function (reason, idx) {
@@ -321,8 +357,7 @@
             }
 
             function loadData() {
-                var days = $('#historyDays').val() || 7;
-                $.get('/WMS/SmallDrillWorkOrder/GetWorkOrders', { historyDays: days })
+                $.get('/WMS/SmallDrillWorkOrder/GetWorkOrders')
                     .done(function (res) {
                         if (!res || res.success === false) {
                             layer.msg((res && res.msg) || '加载失败');
@@ -348,11 +383,8 @@
 
                         sectionData.active = pick(pageData, 'Active') || [];
                         sectionData.waiting = pick(pageData, 'Waiting') || [];
-                        sectionData.history = pick(pageData, 'History') || [];
-
                         renderTable('activeTable', sectionData.active, '#colActionsActive', 'active');
                         renderTable('waitingTable', sectionData.waiting, '#colActionsWaiting', 'waiting');
-                        renderTable('historyTable', sectionData.history, '#colActionsReadonly', 'history');
                     })
                     .fail(function (xhr) {
                         layer.msg('请求失败：' + (xhr.status || '') + ' ' + (xhr.statusText || ''));
@@ -361,16 +393,63 @@
 
             bindTools('activeTable', true, 'active');
             bindTools('waitingTable', true, 'waiting');
-            bindTools('historyTable', false, 'history');
             bindNameToggle('active');
             bindNameToggle('waiting');
-            bindNameToggle('history');
 
             $('#btnRefresh').on('click', loadData);
-            $('#historyDays').on('keydown', function (e) {
-                if (e.keyCode === 13) {
-                    loadData();
-                }
+
+            function guideRow(name, desc, scene) {
+                return '<tr><td style="white-space:nowrap;vertical-align:top;"><b>' + name + '</b></td>' +
+                    '<td style="vertical-align:top;">' + desc + '</td>' +
+                    '<td style="vertical-align:top;">' + scene + '</td></tr>';
+            }
+
+            function guideSection(title, rowsHtml) {
+                return '<div style="margin:6px 0 4px;font-weight:bold;color:#1E9FFF;">' + title + '</div>' +
+                    '<table class="layui-table" lay-size="sm" style="margin:0 0 14px;"><thead><tr>' +
+                    '<th style="width:140px;">按钮</th><th style="width:320px;">作用</th><th>推荐使用场景</th></tr></thead><tbody>' +
+                    rowsHtml + '</tbody></table>';
+            }
+
+            function buildGuideHtml() {
+                var html = '<div style="padding:16px 22px;line-height:1.7;">';
+                html += '<div style="margin-bottom:10px;color:#666;">本指南说明小钻工单各按钮的作用与推荐使用场景。所有“取消 / 结案”类操作都会要求填写原因，请如实填写，便于追溯。</div>';
+
+                html += guideSection('一、工单级操作（顶部按钮 / 工单行）',
+                    guideRow('刷新', '重新加载工单与规格进度。', '界面数据不是最新、或刚处理完想确认结果时点一下。') +
+                    guideRow('历史工单', '查看已完成 / 已取消 / 强制结案的历史工单。', '需要查询某张旧工单的处理结果时。') +
+                    guideRow('开启下一工单', '当前工单全部装盘完成后，激活下一张等待中的工单。', '当前工单已全部“已装盘”，现场要开始下一张单时。') +
+                    guideRow('诊断工单状态', '自动扫描“卡住”的进行中工单（实际已无在途却仍显示进行中），可一键修复状态。', '工单明明已出完却一直显示“进行中”、无法开启下一工单时。') +
+                    guideRow('整单取消', '作废整张工单，把未完成托盘全部标记异常。仅允许未下发 WCS 的托盘取消，已下发 / 已出库的会被阻止并列出。', '工单下错、或整张单不再需要时。') +
+                    guideRow('强制结案', '工单仍有异常盘、但库内无库存无法换料时，强制结束并进入历史。', '异常盘换不到料、只能线下人工处理时。')
+                );
+
+                html += guideSection('二、规格级操作（规格行）',
+                    guideRow('下一规格', '当前规格已装完或需提前结束，开启本工单的下一个规格。', '当前规格的托盘都装盘完成，开始下一规格时。') +
+                    guideRow('取消当前规格', '放弃当前规格未下发的托盘（标记异常）。已下发 WCS / 已出库的托盘会被阻止。', '某个规格下错、或该规格不再需要时。') +
+                    guideRow('托盘明细 / 换料', '查看该规格下所有出库任务（托盘）及其状态，并可对单个托盘做异常 / 换料。', '需要查看某规格托盘进度、或处理异常托盘时。')
+                );
+
+                html += guideSection('三、托盘级操作（托盘明细弹窗内）',
+                    guideRow('强制异常', '把某个托盘标记为异常，以便后续换料补配。已下发 WCS、已出库的托盘也可强制异常（会二次确认）；堆垛机执行中的需确认“强制模式”。', '某盒出现异常：库位实际没盒、出库途中翻盒、无法装盘等。') +
+                    guideRow('换料补配', '对“已异常”的托盘，从库存中另取一个新盒补上，替代异常盒。', '托盘已强制异常后，需要补一个新盒继续装盘时。')
+                );
+
+                html += '<div style="margin-top:6px;padding:9px 12px;background:#fff7e6;border:1px solid #ffe0b2;border-radius:4px;color:#a15c00;">' +
+                    '<b>推荐处理流程：</b>托盘异常 → 先点“强制异常” → 再点“换料补配”；若库内无库存可补 → 用“强制结案”结束工单。' +
+                    '执行“取消 / 结案”前请确认没有在途托盘，避免误操作。</div>';
+                html += '</div>';
+                return html;
+            }
+
+            $('#btnGuide').on('click', function () {
+                layer.open({
+                    type: 1,
+                    title: '小钻工单 · 操作指南',
+                    area: ['96%', '90%'],
+                    shadeClose: true,
+                    content: buildGuideHtml()
+                });
             });
             $('#btnActivateNextOrder').on('click', function () {
                 if ($(this).prop('disabled')) {
@@ -385,6 +464,89 @@
                     });
                 });
             });
+
+            function statusText(code) {
+                switch ((code || '').toString().toUpperCase()) {
+                    case 'WAITING': return '等待中';
+                    case 'ACTIVE': return '进行中';
+                    case 'ABNORMAL': return '异常中';
+                    case 'COMPLETED': return '已完成';
+                    case 'CANCELLED': return '已取消';
+                    case 'FORCECLOSED': return '强制结案';
+                    default: return code || '';
+                }
+            }
+
+            function buildDiagnoseHtml(data) {
+                var details = data.Details || data.details || [];
+                var unrepairable = data.UnrepairableDetails || data.unrepairableDetails || [];
+                var html = '<div style="padding:10px 14px;line-height:1.8;max-height:420px;overflow:auto;">';
+                html += '<div style="margin-bottom:8px;">' +
+                    '检查进行中工单 <b>' + (data.TotalChecked || data.totalChecked || 0) + '</b> 个，' +
+                    '可修复 <b style="color:#009688;">' + (data.RepairableCount || data.repairableCount || 0) + '</b> 个，' +
+                    '不可修复 <b style="color:#FF5722;">' + (data.UnrepairableCount || data.unrepairableCount || 0) + '</b> 个。</div>';
+                if (details.length > 0) {
+                    html += '<div style="margin:8px 0 4px;font-weight:bold;color:#009688;">可修复工单：</div>';
+                    html += '<table class="layui-table" lay-size="sm" style="margin:0;"><thead><tr>' +
+                        '<th>工单号</th><th>原状态</th><th>将改为</th><th>原因</th></tr></thead><tbody>';
+                    details.forEach(function (it) {
+                        html += '<tr><td>' + (it.OrderId || it.orderId) + '</td><td>' + statusText(it.OldStatus || it.oldStatus) +
+                            '</td><td>' + statusText(it.NewStatus || it.newStatus) + '</td><td>' + (it.Reason || it.reason) + '</td></tr>';
+                    });
+                    html += '</tbody></table>';
+                } else {
+                    html += '<div style="margin:8px 0;color:#999;">没有可自动修复的卡住工单。</div>';
+                }
+                if (unrepairable.length > 0) {
+                    html += '<div style="margin:10px 0 4px;font-weight:bold;color:#FF5722;">不可修复工单（仍需人工处理）：</div>';
+                    html += '<table class="layui-table" lay-size="sm" style="margin:0;"><thead><tr>' +
+                        '<th>工单号</th><th>状态</th><th>原因</th></tr></thead><tbody>';
+                    unrepairable.forEach(function (it) {
+                        html += '<tr><td>' + (it.OrderId || it.orderId) + '</td><td>' + statusText(it.OldStatus || it.oldStatus) +
+                            '</td><td>' + (it.Reason || it.reason) + '</td></tr>';
+                    });
+                    html += '</tbody></table>';
+                }
+                html += '</div>';
+                return html;
+            }
+
+            $('#btnDiagnoseStuckOrders').on('click', function () {
+                var loading = layer.load(1);
+                $.post('/WMS/SmallDrillWorkOrder/DiagnoseStuckOrders', { dryRun: true }, function (res) {
+                    layer.close(loading);
+                    var data = (res && res.data) ? res.data : {};
+                    var repairable = data.RepairableCount || data.repairableCount || 0;
+                    layer.open({
+                        type: 1,
+                        title: '诊断工单状态（预览）',
+                        area: ['680px', 'auto'],
+                        content: buildDiagnoseHtml(data),
+                        btn: repairable > 0 ? ['确认修复', '取消'] : ['关闭'],
+                        yes: function (idx) {
+                            if (repairable <= 0) {
+                                layer.close(idx);
+                                return;
+                            }
+                            layer.close(idx);
+                            var loading2 = layer.load(1);
+                            $.post('/WMS/SmallDrillWorkOrder/DiagnoseStuckOrders', { dryRun: false }, function (res2) {
+                                layer.close(loading2);
+                                layer.alert((res2 && res2.msg) || '修复完成', function () {
+                                    loadData();
+                                });
+                            }).fail(function (xhr) {
+                                layer.close(loading2);
+                                layer.msg('修复请求失败：' + (xhr.status || '') + ' ' + (xhr.statusText || ''));
+                            });
+                        }
+                    });
+                }).fail(function (xhr) {
+                    layer.close(loading);
+                    layer.msg('诊断请求失败：' + (xhr.status || '') + ' ' + (xhr.statusText || ''));
+                });
+            });
+
             loadData();
             setInterval(loadData, 30000);
         });

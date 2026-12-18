@@ -309,10 +309,20 @@
             { field: 'SOURCEORDER', title: '单据编号', align: 'center', width: 200, sort: true },
             {
                 field: 'OUTENABLED', title: '是否占用', align: 'center', sort: true, templet: function (d) {
-                    if (d.OUTENABLED == 0 || d.OUTENABLED === '0') {
-                        return "<span class='layui-badge layui-bg-red'>\u5360\u7528</span>";
+                    // 禁用/冻结
+                    if (d.LOCATIONSTATUS == '冻结站台' || d.LOCATIONSTATUS == '冻结库位') {
+                        return "<span class='layui-badge layui-bg-gray'>禁用</span>";
                     }
-                    return "<span class='layui-badge layui-bg-green'>\u53ef\u7528</span>";
+                    var hasContainer = d.CONTAINER != null && String(d.CONTAINER).trim() !== '';
+                    // 无货 => 空闲
+                    if (!hasContainer) {
+                        return "<span class='layui-badge layui-bg-green'>空闲</span>";
+                    }
+                    // 有货：OUTENABLED=1 为在库，0 为已锁定出库/待出库
+                    if (d.OUTENABLED == 1 || d.OUTENABLED === '1') {
+                        return "<span class='layui-badge layui-bg-red'>占用(在库)</span>";
+                    }
+                    return "<span class='layui-badge layui-bg-orange'>出库占用</span>";
                 }
             },
             {
@@ -521,6 +531,22 @@
         var ITEMCODE = $("#searchITEMCODE").val();
         var LOT = $("#searchLOT").val();
         var CONTAINERTYPE = '';
+
+        // 规格统计模式：导出规格汇总数据（含库存剩余盒数/库存针数/当前占用盒数），
+        // 否则会用库位数据填充规格列导致后三列为空。
+        if (inventoryTableMode === 'gg') {
+            hg.request('/WMS/Inventory/GetGGlist?SOURCEORDER=' + encodeURIComponent(SOURCEORDER || '')
+                + '&page=1&limit=2147483647'
+                , function (data) {
+                    if (data && data.rows && data.rows.length > 0) {
+                        hg.table.exportfile("product", data.rows);
+                    } else {
+                        layui.layer.msg('没有可导出的规格统计数据');
+                    }
+                });
+            return;
+        }
+
         hg.request('/WMS/Inventory/GetExportlist?ZONECODE=' + ZONECODE + "&LOCATIONCODE=" + LOCATIONCODE
             + "&LOCATIONSTATUS=" + LOCATIONSTATUS + "&SOURCEORDER=" + SOURCEORDER + "&CONTAINER=" + CONTAINER
             + "&ITEMCODE=" + ITEMCODE + "&LOT=" + LOT + "&CONTAINERTYPE=" + CONTAINERTYPE

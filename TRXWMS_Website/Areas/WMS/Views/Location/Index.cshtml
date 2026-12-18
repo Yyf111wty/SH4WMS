@@ -240,12 +240,20 @@
             },
             {
                 field: 'OUTENABLED', title: '占用状态', align: 'center', width: 120, sort: true, templet: function (d) {
-                    var hasContainer = d.CONTAINER != null
-                        && String(d.CONTAINER).trim() !== '';
-                    if (hasContainer) {
-                        return "<span class='layui-badge layui-bg-red'>占用</span>";
+                    // 禁用
+                    if (d.ENABLED == 0 || d.ENABLED === '0') {
+                        return "<span class='layui-badge layui-bg-gray'>禁用</span>";
                     }
-                    return "<span class='layui-badge layui-bg-green'>可用</span>";
+                    var hasContainer = d.CONTAINER != null && String(d.CONTAINER).trim() !== '';
+                    // 无货 => 空闲
+                    if (!hasContainer) {
+                        return "<span class='layui-badge layui-bg-green'>空闲</span>";
+                    }
+                    // 有货：OUTENABLED=1 为在库，0 为已锁定出库/待出库
+                    if (d.OUTENABLED == 1 || d.OUTENABLED === '1') {
+                        return "<span class='layui-badge layui-bg-red'>占用(在库)</span>";
+                    }
+                    return "<span class='layui-badge layui-bg-orange'>出库占用</span>";
                 }
             },
             { field: 'REMARK', title: '备注信息', align: 'center', width: 200, sort: true },

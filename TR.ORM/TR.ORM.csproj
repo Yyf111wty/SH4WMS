@@ -235,6 +235,7 @@
     <Compile Include="wms_stocker_task.cs">
       <DependentUpon>Models.tt</DependentUpon>
     </Compile>
+    <Compile Include="wms_smalldrill_workorder.cs" />
     <Compile Include="wms_transfer_task.cs">
       <DependentUpon>Models.tt</DependentUpon>
     </Compile>

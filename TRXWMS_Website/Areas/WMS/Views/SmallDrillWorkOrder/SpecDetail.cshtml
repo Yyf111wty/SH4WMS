@@ -17,6 +17,13 @@
         .meta-bar { margin-bottom: 12px; padding: 10px; background: #f8f8f8; border-radius: 4px; font-size: 13px; }
         .meta-bar b { color: #1E9FFF; }
         .status-abnormal { color: #FF5722; }
+        .tray-state { font-weight: 600; }
+        .tray-state.state-0 { color: #909399; }
+        .tray-state.state-1 { color: #1E9FFF; }
+        .tray-state.state-2 { color: #FFB800; }
+        .tray-state.state-3 { color: #009688; }
+        .tray-state.state-5 { color: #FF5722; }
+        .wcs-sync-tip { margin-top: 8px; color: #1a1a1a; font-weight: 600; }
         .type-replacement { color: #FFB800; }
         .btn-force-abnormal {
             background: #FF5722 !important;
@@ -44,8 +51,7 @@
     <table id="trayTable" lay-filter="trayTable"></table>
 
     <script type="text/html" id="colState">
-        {{# if(d.State === 5){ }}<span class="status-abnormal">{{ d.StateText }}</span>
-        {{# } else { }}{{ d.StateText }}{{# } }}
+        <span class="tray-state state-{{ d.State }}">{{ d.StateText }}</span>
     </script>
 
     <script type="text/html" id="colType">
@@ -99,7 +105,12 @@
 
                     table.render({
                         elem: '#trayTable',
-                        data: d.Trays || [],
+                        data: (d.Trays || []).slice().sort(function (a, b) {
+                            var sa = Number(a.State), sb = Number(b.State);
+                            if (isNaN(sa)) sa = 999; if (isNaN(sb)) sb = 999;
+                            if (sa !== sb) return sa - sb;
+                            return String(a.Container || '').localeCompare(String(b.Container || ''));
+                        }),
                         page: false,
                         limit: 500,
                         cols: [[
@@ -118,9 +129,58 @@
                                 if (typeof val === 'string' && val.indexOf('/Date(') >= 0) return FormatToDate(val);
                                 return val;
                             } },
+                            { title: '是否下发WCS', width: 110, templet: function (d) {
+                                var q = (d.QuestFlag !== undefined && d.QuestFlag !== null) ? d.QuestFlag : d.questFlag;
+                                return (q === 1 || q === '1' || q === true)
+                                    ? '<span style="color:#009688;">已下发</span>'
+                                    : '<span style="color:#999;">未下发</span>';
+                            } },
+                            { title: '最后修改时间', width: 170, templet: function (d) {
+                                var val = d.LastEditTime || d.lastEditTime;
+                                if (!val) return '';
+                                if (typeof val === 'string' && val.indexOf('/Date(') >= 0) return FormatToDate(val);
+                                return val;
+                            } },
                             { title: '操作', width: 160, toolbar: '#colActions', fixed: 'right' }
                         ]]
                     });
+                });
+            }
+
+            function isWcsDispatched(row) {
+                var q = (row && row.QuestFlag !== undefined && row.QuestFlag !== null) ? row.QuestFlag : (row ? row.questFlag : 0);
+                return q === 1 || q === '1' || q === true;
+            }
+
+            function wcsSyncTipHtml() {
+                return '<div class="wcs-sync-tip">如确认标记异常，需要人工在WCS中同步标记异常！</div>';
+            }
+
+            function submitAbnormal(row, reason, forceInTransit) {
+                $.post('/WMS/SmallDrillWorkOrder/MarkTrayAbnormal', {
+                    orderId: orderId,
+                    skuSeq: skuSeq,
+                    container: row.Container,
+                    reason: reason,
+                    forceInTransit: forceInTransit
+                }, function (res) {
+                    if (res && res.success) {
+                        layer.msg(res.msg || '已标记异常');
+                        loadTrays();
+                        return;
+                    }
+                    var msg = (res && res.msg) || '标记异常失败';
+                    // 执行中的托盘默认受保护，提示后由操作员二次确认再强制放行
+                    if (!forceInTransit && /执行中|强制模式/.test(msg)) {
+                        var content = msg + '。确认对该托盘强制异常并将任务置异常？'
+                            + (isWcsDispatched(row) ? wcsSyncTipHtml() : '');
+                        layer.confirm(content, { title: '执行中强制异常' }, function (idx) {
+                            layer.close(idx);
+                            submitAbnormal(row, reason, true);
+                        });
+                    } else {
+                        layer.msg(msg);
+                    }
                 });
             }
 
@@ -130,18 +190,19 @@
                     layer.prompt({
                         title: '强制异常：' + row.Container,
                         formType: 2,
-                        value: row.State === 2 ? '已到站台无法装盘' : '在库托盘异常'
+                        value: row.State === 2 ? '已到站台无法装盘' : (row.State === 1 ? '出库途中异常(执行中)' : '在库托盘异常')
                     }, function (reason, index) {
                         layer.close(index);
-                        $.post('/WMS/SmallDrillWorkOrder/MarkTrayAbnormal', {
-                            orderId: orderId,
-                            skuSeq: skuSeq,
-                            container: row.Container,
-                            reason: reason
-                        }, function (res) {
-                            layer.msg(res.msg || '');
-                            if (res.success) loadTrays();
-                        });
+                        if (isWcsDispatched(row)) {
+                            layer.confirm('确认将盒子 ' + row.Container + ' 强制取消并标记异常？' + wcsSyncTipHtml(), {
+                                title: '已下发WCS提示'
+                            }, function (idx) {
+                                layer.close(idx);
+                                submitAbnormal(row, reason, Number(row.State) === 1);
+                            });
+                        } else {
+                            submitAbnormal(row, reason, false);
+                        }
                     });
                 } else if (obj.event === 'swap') {
                     layer.confirm('确认为异常盒 ' + row.Container + ' 补配新托盘？', function (idx) {

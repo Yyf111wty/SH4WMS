@@ -27,6 +27,22 @@ namespace TRXWMS.Controllers
             return OkResult(_workOrderService.GetWorkOrders(historyDays));
         }
 
+        [HttpGet, Route("api/wms/smalldrill/workorders/history")]
+        public ReslutJson GetHistoryWorkOrders(int page = 1, int limit = 20, int historyDays = 30,
+            string startDate = null, string endDate = null, string status = null)
+        {
+            return OkResult(_workOrderService.GetHistoryWorkOrders(page, limit, historyDays, startDate, endDate, status));
+        }
+
+        [HttpGet, Route("api/wms/smalldrill/workorders/history/details")]
+        public ReslutJson GetHistoryWorkOrderDetails(string orderId)
+        {
+            var data = _workOrderService.GetHistoryWorkOrderDetails(orderId);
+            return data == null
+                ? new ReslutJson { success = false, msg = "历史工单不存在" }
+                : OkResult(data);
+        }
+
         [HttpGet, Route("api/wms/smalldrill/spec/trays")]
         public ReslutJson GetSpecTrays(string orderId, int skuSeq)
         {
@@ -42,6 +58,7 @@ namespace TRXWMS.Controllers
                 json?["skuSeq"] != null ? int.Parse(json["skuSeq"].ToString()) : 0,
                 json?["container"]?.ToString(),
                 json?["reason"]?.ToString(),
+                json?["forceInTransit"] != null && bool.TryParse(json["forceInTransit"].ToString(), out bool forceInTransit) && forceInTransit,
                 json?["editor"]?.ToString(),
                 ip));
         }
@@ -87,6 +104,7 @@ namespace TRXWMS.Controllers
                 json?["orderId"]?.ToString(),
                 json?["skuSeq"] != null ? int.Parse(json["skuSeq"].ToString()) : 0,
                 json?["reason"]?.ToString(),
+                json?["confirmWcsCompleted"] != null && bool.TryParse(json["confirmWcsCompleted"].ToString(), out bool confirmWcsCompleted) && confirmWcsCompleted,
                 json?["editor"]?.ToString(),
                 ip));
         }
@@ -111,6 +129,16 @@ namespace TRXWMS.Controllers
                 json?["reason"]?.ToString(),
                 json?["editor"]?.ToString(),
                 ip));
+        }
+
+        [HttpPost, Route("api/wms/smalldrill/diagnose-stuck-orders")]
+        public ReslutJson DiagnoseStuckOrders(JObject json)
+        {
+            string ip = HttpContext.Current?.Request?.UserHostAddress ?? string.Empty;
+            bool dryRun = json?["dryRun"] != null
+                && bool.TryParse(json["dryRun"].ToString(), out bool dry) && dry;
+            var data = _workOrderService.DiagnoseStuckOrders(dryRun, json?["editor"]?.ToString(), ip);
+            return OkResult(data);
         }
 
         private static ReslutJson OkResult(object data)

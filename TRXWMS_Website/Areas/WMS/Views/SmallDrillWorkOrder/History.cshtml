@@ -1,0 +1,245 @@
+@{
+    Layout = null;
+}
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>小钻历史工单</title>
+    <link rel="stylesheet" href="~/lib/layui/css/layui.css">
+    <link rel="stylesheet" href="~/lib/admin/admin.css">
+    <script src="~/lib/admin/jquery-1.9.1.min.js"></script>
+    <script src="~/lib/layui/layui.js"></script>
+    <style>
+        body { background: #f2f2f2; }
+        .toolbar { padding: 12px 16px; background: #fff; margin-bottom: 12px; }
+        .history-master { cursor: pointer; color: #1E9FFF; }
+        .history-child { color: #666; padding-left: 24px; }
+        .status-completed { color: #009688; }
+        .status-abnormal { color: #FF5722; }
+        .hint { color: #888; font-size: 12px; }
+    </style>
+</head>
+<body class="layui-body-content">
+    <div class="layui-fluid">
+        <div class="layui-card">
+            <div class="layui-card-header"><i class="layui-icon layui-icon-time"></i> 小钻历史工单</div>
+            <div class="layui-card-body">
+                <div class="toolbar">
+                    <a class="layui-btn layui-btn-sm layui-btn-primary" href="/WMS/SmallDrillWorkOrder/Index"><i class="layui-icon layui-icon-left"></i> 返回工单调度</a>
+                    <span style="margin-left:12px;">开始日期</span>
+                    <input type="text" id="startDate" class="layui-input" style="display:inline-block;width:130px;height:30px;" placeholder="开始日期" readonly>
+                    <span style="margin-left:8px;">结束日期</span>
+                    <input type="text" id="endDate" class="layui-input" style="display:inline-block;width:130px;height:30px;" placeholder="结束日期" readonly>
+                    <span style="margin-left:8px;">状态</span>
+                    <select id="statusFilter" class="layui-input" style="display:inline-block;width:120px;height:30px;padding:0 6px;">
+                        <option value="">全部</option>
+                        <option value="COMPLETED">已完成</option>
+                        <option value="CANCELLED">已取消</option>
+                        <option value="FORCECLOSED">强制结案</option>
+                    </select>
+                    <button class="layui-btn layui-btn-sm" id="btnSearch"><i class="layui-icon layui-icon-search"></i> 查询</button>
+                    <span class="hint" style="margin-left:12px;">不选日期时默认显示最近一个月，按工单创建时间倒序</span>
+                </div>
+                <table id="historyTable" lay-filter="historyTable"></table>
+                <div id="historyPager" style="text-align:right;"></div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        layui.use(['table', 'layer', 'laydate'], function () {
+            var table = layui.table;
+            var layer = layui.layer;
+            var laydate = layui.laydate;
+            var $ = layui.$;
+            var pageSize = 20;
+            var page = 1;
+            var historyDays = 30;
+            var loading = {};
+            var masters = [];
+            var detailsByOrder = {};
+            var totalCount = 0;
+            var pagerInitialized = false;
+
+            laydate.render({ elem: '#startDate', trigger: 'click' });
+            laydate.render({ elem: '#endDate', trigger: 'click' });
+
+            function formatDate(value) {
+                if (!value) return '-';
+                var date = value instanceof Date ? value : new Date(value);
+                if (isNaN(date.getTime())) return value;
+                var pad = function (n) { return n < 10 ? '0' + n : n; };
+                return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) + ' ' +
+                    pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds());
+            }
+
+            function pick(obj, name) {
+                if (!obj) return null;
+                if (obj[name] !== undefined && obj[name] !== null) return obj[name];
+                var lower = name.charAt(0).toLowerCase() + name.slice(1);
+                return obj[lower];
+            }
+
+            function flatten() {
+                var rows = [];
+                masters.forEach(function (master) {
+                    var orderId = pick(master, 'OrderId');
+                    var detail = detailsByOrder[orderId];
+                    var row = $.extend({}, master, {
+                        IsSpec: false,
+                        _expanded: !!detail,
+                        _status: pick(master, 'QueueStatus'),
+                        _skuCount: detail ? (pick(detail, 'Children') || []).length : 0
+                    });
+                    rows.push(row);
+                    if (detail) {
+                        (pick(detail, 'Children') || []).forEach(function (spec) {
+                            rows.push($.extend({}, spec, {
+                                IsSpec: true,
+                                OrderId: orderId,
+                                QueueStatus: pick(master, 'QueueStatus'),
+                                QueueStatusText: pick(master, 'QueueStatusText')
+                            }));
+                        });
+                    }
+                });
+                return rows;
+            }
+
+            function render(data) {
+                table.render({
+                    elem: '#historyTable',
+                    id: 'historyTable',
+                    data: data,
+                    cols: [[
+                        { field: 'Workname', title: '工单/规格', minWidth: 340, templet: function (d) {
+                            if (d.IsSpec) return '<span class="history-child">└ 规格 #' + (d.SkuSeq || '') + ' ' + (d.Spec || '') + '</span>';
+                            var label = d._expanded ? '收起' : '展开';
+                            return '<span class="history-master" lay-event="toggleDetails">' + (d.Workname || d.OrderId || '') +
+                                ' <span class="hint">（' + label + '规格明细）</span></span>';
+                        } },
+                        { field: 'OrderId', title: '工单号', width: 200, templet: function (d) { return d.IsSpec ? '' : (d.OrderId || ''); } },
+                        { field: 'QueueStatusText', title: '状态', width: 130, templet: function (d) {
+                            if (d.IsSpec) return '-';
+                            return d.QueueStatus === 'completed'
+                                ? '<span class="status-completed">' + (d.QueueStatusText || '') + '</span>'
+                                : '<span class="status-abnormal">' + (d.QueueStatusText || '') + '</span>';
+                        } },
+                        { title: '进度', width: 220, templet: function (d) {
+                            if (d.IsSpec) return '需求 ' + (d.DemandQty || 0) + ' / 已装 ' + (d.DoneTrays || 0) + ' / 异常 ' + (d.AbnormalTrays || 0);
+                            return '需求 ' + (d.DemandQty || 0) + ' / 已装 ' + (d.DoneTrays || 0) + ' / 异常 ' + (d.AbnormalTrays || 0);
+                        } },
+        { field: 'SkuCount', title: '规格数', width: 90, templet: function (d) { return d.IsSpec ? '' : (d._skuCount || d.SkuCount || 0); } },
+                        { field: 'CreateTime', title: '创建时间', width: 180, templet: function (d) { return d.IsSpec ? '' : formatDate(d.CreateTime); } },
+                        { field: 'LastEditTime', title: '最后修改时间', width: 180, templet: function (d) { return d.IsSpec ? '' : formatDate(d.LastEditTime); } },
+                        { title: '明细', width: 110, fixed: 'right', templet: function (d) {
+                            if (d.IsSpec) return '<button class="layui-btn layui-btn-xs layui-btn-primary" lay-event="detail">出库明细</button>';
+                            return '';
+                        } }
+                    ]],
+                    page: false,
+                    limit: pageSize,
+                    text: { none: '最近一个月没有历史工单' }
+                });
+            }
+
+            function loadPage() {
+                $.get('/WMS/SmallDrillWorkOrder/GetHistoryWorkOrders', {
+                    page: page,
+                    limit: pageSize,
+                    historyDays: historyDays,
+                    startDate: $('#startDate').val() || '',
+                    endDate: $('#endDate').val() || '',
+                    status: $('#statusFilter').val() || ''
+                }).done(function (res) {
+                    if (!res || res.success === false) {
+                        layer.msg((res && res.msg) || '历史工单加载失败');
+                        return;
+                    }
+                    var result = pick(res, 'data') || {};
+                    masters = pick(result, 'Data') || [];
+                    totalCount = pick(result, 'Count') || 0;
+                    detailsByOrder = {};
+                    render(flatten());
+                        if (!pagerInitialized) {
+                            pagerInitialized = true;
+                            layui.laypage.render({
+                                elem: 'historyPager',
+                                curr: page,
+                                limit: pageSize,
+                                limits: [10, 20, 50, 100],
+                                count: totalCount,
+                                layout: ['count', 'prev', 'page', 'next', 'limit', 'skip'],
+                                jump: function (obj, first) {
+                                    if (!first && (obj.curr !== page || obj.limit !== pageSize)) {
+                                        page = obj.curr;
+                                        pageSize = obj.limit;
+                                        loadPage();
+                                    }
+                                }
+                            });
+                        } else {
+                            layui.laypage.render({
+                                elem: 'historyPager', curr: page, limit: pageSize, limits: [10, 20, 50, 100], count: totalCount,
+                                layout: ['count', 'prev', 'page', 'next', 'limit', 'skip'],
+                                jump: function (obj, first) {
+                                    if (!first && (obj.curr !== page || obj.limit !== pageSize)) {
+                                        page = obj.curr;
+                                        pageSize = obj.limit;
+                                        loadPage();
+                                    }
+                                }
+                            });
+                        }
+                }).fail(function (xhr) {
+                    layer.msg('请求失败：' + (xhr.status || '') + ' ' + (xhr.statusText || ''));
+                });
+            }
+
+            table.on('tool(historyTable)', function (obj) {
+                var row = obj.data;
+                if (obj.event === 'detail' && row.IsSpec) {
+                    var detailOrderId = pick(row, 'OrderId');
+                    var detailSkuSeq = pick(row, 'SkuSeq');
+                    layer.open({
+                        type: 2,
+                        title: '出库任务明细（只读）',
+                        area: ['90%', '620px'],
+                        content: '/WMS/SmallDrillWorkOrder/SpecDetail?orderId=' + encodeURIComponent(detailOrderId) + '&skuSeq=' + detailSkuSeq
+                    });
+                    return;
+                }
+                if (obj.event !== 'toggleDetails' || row.IsSpec) return;
+                var orderId = pick(row, 'OrderId');
+                if (!orderId) return;
+                if (detailsByOrder[orderId]) {
+                    delete detailsByOrder[orderId];
+                    render(flatten());
+                    return;
+                }
+                if (loading[orderId]) return;
+                loading[orderId] = true;
+                $.get('/WMS/SmallDrillWorkOrder/GetHistoryWorkOrderDetails', { orderId: orderId })
+                    .done(function (res) {
+                        if (!res || !res.success || !res.data) {
+                            layer.msg((res && res.msg) || '加载工单明细失败');
+                            return;
+                        }
+                        detailsByOrder[orderId] = res.data;
+                        render(flatten());
+                    })
+                    .fail(function () { layer.msg('工单明细请求失败'); })
+                    .always(function () { loading[orderId] = false; });
+            });
+
+            $('#btnSearch').on('click', function () {
+                page = 1;
+                loadPage();
+            });
+
+            loadPage();
+        });
+    </script>
+</body>
+</html>

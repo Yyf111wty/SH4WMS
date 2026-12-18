@@ -6,7 +6,6 @@
 <html>
 
 <head>
-
     <meta charset="utf-8">
     <title>巷道管理</title>
     <link rel="stylesheet" href="~/lib/layui/css/layui.css">
@@ -14,382 +13,257 @@
     <script src="~/lib/layui/layui.js"></script>
 </head>
 
-
 <body class="layui-body-content">
     <div class="layui-fluid">
 
-
         <div class="layui-card">
 
-
             <div class="layui-card-header">
-
-                巷道开关管理
-
+                巷道管理（可校正待入库数、配置待入库上限、启用/屏蔽；开关会同步 WCS）
             </div>
-
-
 
             <div class="layui-card-body">
 
+                <div style="margin-bottom:10px;">
+                    <button id="btnRefreshLane" type="button" class="layui-btn layui-btn-sm layui-btn-normal">
+                        <i class="layui-icon layui-icon-refresh"></i> 刷新待入库数
+                    </button>
+                    <span id="laneRefreshTime" style="color:#999;margin-left:10px;"></span>
+                </div>
 
                 <table class="layui-table">
 
-
                     <thead>
-
                         <tr>
-
-                            <th>巷道编号</th>
-
-                            <th>当前状态</th>
-
+                            <th style="width:220px;">巷道</th>
+                            <th style="width:220px;">待入库（当前 / 上限）</th>
+                            <th style="width:200px;">待入库上限</th>
+                            <th style="width:120px;">当前状态</th>
                             <th>操作</th>
-
                         </tr>
-
-
                     </thead>
-
 
                     <tbody id="laneBody">
                     </tbody>
 
-
                 </table>
-
 
             </div>
 
-
         </div>
-
 
     </div>
 
-
-
     <script>
-
 
         layui.use(['layer'], function () {
 
-
             var layer = layui.layer;
 
-
-
             //页面加载
-
             $(function () {
-
                 GetLane();
-
             });
 
+            //刷新待入库数
+            $(document).on("click", "#btnRefreshLane", function () {
+                var loadIdx = layer.load(1, { shade: 0.1 });
+                GetLane(function () {
+                    layer.close(loadIdx);
 
+                    var t = new Date();
+                    var hh = ("0" + t.getHours()).slice(-2);
+                    var mm = ("0" + t.getMinutes()).slice(-2);
+                    var ss = ("0" + t.getSeconds()).slice(-2);
+                    $("#laneRefreshTime").text("上次刷新：" + hh + ":" + mm + ":" + ss);
 
-
+                    layer.msg("已刷新待入库数");
+                });
+            });
 
             /**
-             * 获取巷道状态
+             * 获取巷道列表（设备表为准：待入库数/上限/启用状态）
              */
-            function GetLane() {
-
+            function GetLane(onComplete) {
 
                 $.ajax({
-
                     type: "GET",
-
                     url: "/WMS/Lane/GetLane",
-
-
                     dataType: "json",
-
-
                     success: function (res) {
-
-
                         if (res.success) {
-
-                            createLaneHtml(res.data);
-
+                            createLaneHtml(res.data || []);
                         }
                         else {
-
-                            layer.msg(res.message);
-
+                            layer.msg(res.message || "获取巷道失败");
                         }
-
-
                     },
-
-
                     error: function () {
-
                         layer.msg("获取巷道失败");
-
+                    },
+                    complete: function () {
+                        if (typeof onComplete === "function") {
+                            onComplete();
+                        }
                     }
-
-
                 });
-
-
-
             }
-
-
-
-
-
-
 
             /**
              * 生成巷道列表
              */
             function createLaneHtml(data) {
 
+                if (!data || data.length === 0) {
+                    $("#laneBody").html('<tr><td colspan="5" style="text-align:center;color:#999;">暂无巷道数据</td></tr>');
+                    return;
+                }
 
                 var html = "";
 
-
-
                 $.each(data, function (index, item) {
 
+                    var lane = item.lane;
+                    var enabled = item.enabled;
+                    var cnt = parseInt(item.pendingInCount) || 0;
+                    var limit = parseInt(item.pendingInLimit) || 0;
 
-                    var lane = "";
+                    var limitLabel = limit > 0 ? limit : "不限";
+                    var countMax = limit > 0 ? limit : 9999;
 
-                    var enabled = 0;
-
-
-
-                    //解析Key Value格式
-
-                    $.each(item, function (i, obj) {
-
-                        if (obj.Key == "lane") {
-
-                            lane = obj.Value;
-
-                        }
-
-
-                        if (obj.Key == "enabled") {
-
-                            enabled = obj.Value;
-
-                        }
-
-
-                    });
-
-
-
-
-                    //补充两位
-
-                    var laneCode =
-                        lane.toString();
-
-
-
-
-                    var stateName =
-                        enabled == 1 ?
-                            "开启" :
-                            "关闭";
-
-
-
-                    var stateClass =
-                        enabled == 1 ?
-                            "layui-bg-green" :
-                            "layui-bg-red";
-
-
-
+                    var stateName = enabled == 1 ? "启用" : "屏蔽";
+                    var stateClass = enabled == 1 ? "layui-bg-green" : "layui-bg-red";
+                    var btnClass = enabled == 1 ? "layui-btn-danger" : "";
+                    var btnText = enabled == 1 ? "屏蔽" : "启用";
 
                     html += `
-
-
-                <tr>
-
-
-                    <td>
-
-                        ${laneCode}巷道
-
-                    </td>
-
-
-
-                    <td>
-
-                        <span id="state_${laneCode}"
-                              class="layui-badge ${stateClass}">
-
-                            ${stateName}
-
-                        </span>
-
-
-                    </td>
-
-
-
-
-                    <td>
-
-
-                        <button
-                            class="layui-btn layui-btn-sm"
-
-                            onclick="changeLane('${laneCode}',${enabled})">
-
-
-                            修改开关
-
-
-                        </button>
-
-
-                    </td>
-
-
-
-                </tr>
-
-
-
-                `;
-
-
+                        <tr>
+                            <td>
+                                ${lane}巷道
+                                <span style="color:#999;margin-left:6px;">${item.deviceName || ''}</span>
+                            </td>
+                            <td>
+                                <input type="number" min="0" max="${countMax}" value="${cnt}"
+                                       class="layui-input" style="width:90px;display:inline-block;"
+                                       onchange="savePendingIn('${lane}', this.value)" />
+                                <span style="color:#999;margin-left:6px;">/ ${limitLabel}</span>
+                            </td>
+                            <td>
+                                <input type="number" min="0" max="9999" value="${limit}"
+                                       class="layui-input" style="width:90px;display:inline-block;"
+                                       onchange="savePendingLimit('${lane}', this.value)" />
+                                <span style="color:#999;margin-left:6px;">${limit > 0 ? '盒' : '不限'}</span>
+                            </td>
+                            <td>
+                                <span id="state_${lane}" class="layui-badge ${stateClass}">${stateName}</span>
+                            </td>
+                            <td>
+                                <button class="layui-btn layui-btn-sm ${btnClass}"
+                                        onclick="changeLane('${lane}',${enabled})">
+                                    ${btnText}
+                                </button>
+                            </td>
+                        </tr>
+                    `;
                 });
 
-
-
                 $("#laneBody").html(html);
-
-
-
             }
 
-
-
-
-
-
-
-
-
             /**
-             * 修改巷道状态
+             * 修改巷道启用/屏蔽（同步 WCS + 库位 + 设备表）
              */
             window.changeLane = function (lane, enabled) {
 
+                var newState = enabled == 1 ? 0 : 1;
+                var message = newState == 1
+                    ? "确定启用" + lane + "巷道吗？"
+                    : "确定屏蔽" + lane + "巷道吗？";
 
-                //当前开启 -> 修改关闭
-                //当前关闭 -> 修改开启
+                layer.confirm(message, function (index) {
 
-                var newState =
-                    enabled == 1 ? 0 : 1;
-
-
-
-                var message =
-                    newState == 1 ?
-
-                        "确定开启" + lane + "巷道吗？" :
-
-                        "确定关闭" + lane + "巷道吗？";
-
-
-
-
-
-                layer.confirm(message, function () {
-
-
+                    layer.close(index);
 
                     $.ajax({
-
-
                         type: "POST",
-
-
                         url: "/WMS/Lane/UpdateLaneState",
-
-
-
-                        data:
-                        {
-
-                            lane: lane,
-
-                            enabled: newState
-
-                        },
-
-
-
+                        data: { lane: lane, enabled: newState },
                         dataType: "json",
-
-
-
                         success: function (res) {
-
-
                             if (res.success) {
-
                                 layer.msg("修改成功");
-
-
-                                //重新获取数据库状态
-
                                 GetLane();
-
-
                             }
                             else {
-
-                                layer.msg(res.message);
-
+                                layer.msg(res.message || "修改失败");
                             }
-
-
-
                         },
-
-
                         error: function () {
-
-                            layer.msg(res.message);
-
+                            layer.msg("修改失败");
                         }
-
-
-
                     });
-
-
-
                 });
-
-
-
             }
 
+            /**
+             * 校正待入库数（绝对值覆盖，范围 0..上限）
+             */
+            window.savePendingIn = function (lane, val) {
 
+                var count = parseInt(val, 10);
+                if (isNaN(count) || count < 0) {
+                    layer.msg("待入库数无效");
+                    GetLane();
+                    return;
+                }
 
+                $.ajax({
+                    type: "POST",
+                    url: "/WMS/Lane/UpdateLanePendingIn",
+                    data: { lane: lane, pendingInCount: count },
+                    dataType: "json",
+                    success: function (res) {
+                        layer.msg(res.message || (res.success ? "已更新" : "保存失败"));
+                        GetLane();
+                    },
+                    error: function () {
+                        layer.msg("保存失败");
+                        GetLane();
+                    }
+                });
+            }
 
+            /**
+             * 修改待入库上限（0 表示不限制）
+             */
+            window.savePendingLimit = function (lane, val) {
+
+                var limit = parseInt(val, 10);
+                if (isNaN(limit) || limit < 0 || limit > 9999) {
+                    layer.msg("待入库上限须为 0-9999");
+                    GetLane();
+                    return;
+                }
+
+                $.ajax({
+                    type: "POST",
+                    url: "/WMS/Lane/UpdateLanePendingInLimit",
+                    data: { lane: lane, pendingInLimit: limit },
+                    dataType: "json",
+                    success: function (res) {
+                        layer.msg(res.message || (res.success ? "已更新" : "保存失败"));
+                        GetLane();
+                    },
+                    error: function () {
+                        layer.msg("保存失败");
+                        GetLane();
+                    }
+                });
+            }
 
         });
 
-
-
     </script>
-
-
 
 </body>
 

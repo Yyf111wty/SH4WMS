@@ -25,6 +25,7 @@ namespace TRXWMS.BILL.WCS
         private const string AbnormalTag = "异常";
         private const string ReplacedContainerTag = "原盒:";
         private const string RootContainerTag = "根盒:";
+        private const string WcsCompletedPackingExcludedTag = "已完成出库|人工确认取消当前规格";
 
         private readonly DbContext _db = new DbContext();
         private readonly wms_bill_putoutheaderService _putoutHeaderService = new wms_bill_putoutheaderService();
@@ -45,24 +46,40 @@ namespace TRXWMS.BILL.WCS
 
         public SmallDrillWorkOrderListResult GetWorkOrders(int historyDays)
         {
-            if (historyDays <= 0)
-            {
-                historyDays = 7;
-            }
+            var runningOrders = _db.Db.Queryable<wms_smalldrill_workorder>()
+                .Where(x => x.STATUS == SmallDrillWorkOrderStateService.StatusActive
+                    || x.STATUS == SmallDrillWorkOrderStateService.StatusAbnormal
+                    || x.STATUS == SmallDrillWorkOrderStateService.StatusWaiting)
+                .OrderBy(x => x.CREATETIME)
+                .ToList();
+            var orderIds = runningOrders
+                .Select(x => (x.ORDERID ?? string.Empty).Trim())
+                .Where(x => x.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
 
-            DateTime historyFrom = DateTime.Now.AddDays(-historyDays);
-            var headers = QuerySmallDrillHeaders(null, historyFrom);
-            // 任务按工单时间窗收窄：任务必定晚于所属工单头，这里再留一个同等长度的缓冲，
-            // 避免把 1.7 万条历史任务全部读进内存（原来会做 O(n²) 内存匹配，页面直接卡死）。
-            var tasks = QuerySmallDrillTasks(historyFrom.AddDays(-historyDays));
+            var headers = orderIds.Count == 0
+                ? new List<wms_bill_putoutheader>()
+                : _putoutHeaderService.Query(h => orderIds.Contains(h.ORDERID)
+                    && h.REMARK != null
+                    && h.REMARK.Contains(SmallDrillRemark)
+                    && h.TARGET == SmallDrillTarget).ToList();
+            var tasks = orderIds.Count == 0
+                ? new List<wms_stocker_task>()
+                : _taskService.Query(t => t.TYPE == 2
+                    && t.ENDTAXI == SmallDrillTarget
+                    && t.ORDERINFO != null
+                    && t.ORDERINFO != "").ToList()
+                    .Where(t => orderIds.Any(id => t.ORDERINFO.StartsWith(id + "-", StringComparison.Ordinal)))
+                    .ToList();
 
             PrepareReadSnapshot(headers);
-
             var orderGroups = headers
                 .GroupBy(h => h.ORDERID.Trim())
                 .Select(g => BuildWorkOrderNode(g.Key, g.ToList(), tasks))
                 .OrderBy(n => n.CreateTime)
                 .ToList();
+            ApplyWorkOrderStatusFromMainTable(orderGroups);
 
             string currentOrderId = ResolveCurrentOrderId(orderGroups, tasks);
             int currentSkuSeq = ResolveCurrentSkuSeq(currentOrderId, headers, tasks);
@@ -70,72 +87,148 @@ namespace TRXWMS.BILL.WCS
 
             foreach (var node in orderGroups)
             {
-                bool isCurrentOrder = string.Equals(node.OrderId, currentOrderId, StringComparison.OrdinalIgnoreCase);
-                NormalizeQueueStatusForManualAdvance(node, isCurrentOrder, orderGroups);
-
+                bool isCurrentOrder = OrderIdEquals(node.OrderId, currentOrderId);
                 bool readOnly = node.QueueStatus == "completed" || node.QueueStatus == "abnormal" || node.QueueStatus == "waiting";
                 int executingSkuSeq = ResolveCurrentSkuSeq(node.OrderId, headers, tasks);
                 int advanceFromSkuSeq = ResolveAdvanceFromSkuSeq(node.OrderId, headers, tasks);
-
                 node.ReadOnly = readOnly;
                 bool canActivateNextOrder = isCurrentOrder && ResolveCanActivateNextOrder(node.OrderId, orderGroups);
                 node.CanActivateNextOrder = canActivateNextOrder;
-                node.CanCancelEntireOrder = (node.QueueStatus == "active" || node.QueueStatus == "waiting")
-                    && node.PendingTrays > 0;
-                var orderHeadersForNode = headers
-                    .Where(h => OrderIdEquals(h.ORDERID, node.OrderId))
-                    .ToList();
-                node.CanForceCloseWorkOrder = node.QueueStatus == "active"
-                    && node.PendingTrays == 0
-                    && HasAbnormalAwaitingSwap(orderHeadersForNode);
+                node.CanCancelEntireOrder = (node.QueueStatus == "active" || node.QueueStatus == "waiting") && node.PendingTrays > 0;
+                var orderHeadersForNode = headers.Where(h => OrderIdEquals(h.ORDERID, node.OrderId)).ToList();
+                node.CanForceCloseWorkOrder = node.QueueStatus == "active" && node.PendingTrays == 0 && HasAbnormalAwaitingSwap(orderHeadersForNode);
 
                 if (node.Children != null)
                 {
                     foreach (var spec in node.Children)
                     {
                         spec.ReadOnly = readOnly;
-                        spec.IsCurrentExecutingSpec = node.QueueStatus == "active"
-                            && executingSkuSeq > 0
-                            && spec.SkuSeq == executingSkuSeq;
+                        spec.IsCurrentExecutingSpec = node.QueueStatus == "active" && executingSkuSeq > 0 && spec.SkuSeq == executingSkuSeq;
                         spec.CanActivateNextSpec = node.QueueStatus == "active"
                             && spec.SkuSeq == advanceFromSkuSeq
                             && !HasBlockingWork(node.OrderId, spec.SkuSeq)
                             && HasActivatableNextSpec(node.OrderId, spec.SkuSeq);
-                        spec.CanCancelCurrentSpec = node.QueueStatus == "active"
-                            && spec.IsCurrentExecutingSpec
-                            && spec.PendingTrays > 0;
-                        // 当前执行规格行也显示「下一工单」（父行折叠时用户常只看规格行）
+                        spec.CanCancelCurrentSpec = node.QueueStatus == "active" && spec.IsCurrentExecutingSpec && spec.PendingTrays > 0;
                         spec.CanActivateNextOrder = canActivateNextOrder && spec.IsCurrentExecutingSpec;
                     }
                 }
-                if (isCurrentOrder)
-                {
-                    currentNode = node;
-                }
+                if (isCurrentOrder) currentNode = node;
             }
 
-            var activeList = new List<SmallDrillWorkOrderTreeNode>();
-            if (currentNode != null && currentNode.QueueStatus == "active")
-            {
-                activeList.Add(currentNode);
-            }
+            var activeList = orderGroups.Where(n => n.QueueStatus == "active").OrderBy(n => n.CreateTime).ToList();
+            var waitingList = orderGroups.Where(n => n.QueueStatus == "waiting").OrderBy(n => n.CreateTime).ToList();
+            bool canNext = ResolveCanActivateNextOrder(currentOrderId, orderGroups);
 
-            bool listCanActivateNextOrder = ResolveCanActivateNextOrder(currentOrderId, orderGroups);
             return new SmallDrillWorkOrderListResult
             {
                 CurrentOrderId = currentOrderId,
                 CurrentSkuSeq = currentSkuSeq,
-                CanActivateNextOrder = listCanActivateNextOrder,
-                ActivateNextOrderBlockReason = listCanActivateNextOrder
-                    ? string.Empty
-                    : ExplainCanActivateNextOrderBlock(currentOrderId, orderGroups),
+                CanActivateNextOrder = canNext,
+                ActivateNextOrderBlockReason = canNext ? string.Empty : ExplainCanActivateNextOrderBlock(currentOrderId, orderGroups),
                 Active = activeList,
-                Waiting = orderGroups.Where(n => n.QueueStatus == "waiting").OrderBy(n => n.CreateTime).ToList(),
-                History = orderGroups
-                    .Where(n => n.QueueStatus == "completed" || n.QueueStatus == "abnormal")
-                    .OrderByDescending(n => n.CreateTime)
-                    .Take(50)
-                    .ToList()
+                Waiting = waitingList,
+                History = new List<SmallDrillWorkOrderTreeNode>()
+            };
+        }
+
+        public SmallDrillWorkOrderHistoryPageResult GetHistoryWorkOrders(int page, int limit, int historyDays, string startDate = null, string endDate = null, string status = null)
+        {
+            page = Math.Max(1, page);
+            limit = Math.Max(1, Math.Min(limit, 100));
+            historyDays = historyDays <= 0 ? 30 : Math.Min(historyDays, 3650);
+
+            DateTime? from = null;
+            DateTime? to = null;
+            DateTime parsed;
+            if (!string.IsNullOrWhiteSpace(startDate) && DateTime.TryParse(startDate.Trim(), out parsed))
+                from = parsed.Date;
+            if (!string.IsNullOrWhiteSpace(endDate) && DateTime.TryParse(endDate.Trim(), out parsed))
+                to = parsed.Date.AddDays(1).AddSeconds(-1);
+            // 未指定日期范围时，回退为“最近 historyDays 天”
+            if (!from.HasValue && !to.HasValue)
+                from = DateTime.Now.AddDays(-historyDays);
+
+            var query = _db.Db.Queryable<wms_smalldrill_workorder>()
+                .Where(x => x.STATUS == SmallDrillWorkOrderStateService.StatusCompleted
+                    || x.STATUS == SmallDrillWorkOrderStateService.StatusCancelled
+                    || x.STATUS == SmallDrillWorkOrderStateService.StatusForceClosed);
+            if (from.HasValue)
+            {
+                DateTime fromValue = from.Value;
+                query = query.Where(x => x.CREATETIME >= fromValue);
+            }
+            if (to.HasValue)
+            {
+                DateTime toValue = to.Value;
+                query = query.Where(x => x.CREATETIME <= toValue);
+            }
+            if (!string.IsNullOrWhiteSpace(status))
+            {
+                string statusValue = status.Trim().ToUpperInvariant();
+                query = query.Where(x => x.STATUS == statusValue);
+            }
+
+            int count = query.Count();
+            var data = query.OrderBy(x => x.CREATETIME, OrderByType.Desc)
+                .ToPageList(page, limit)
+                .Select(ToHistoryNode)
+                .ToList();
+
+            return new SmallDrillWorkOrderHistoryPageResult
+            {
+                Page = page,
+                Limit = limit,
+                Count = count,
+                Data = data
+            };
+        }
+
+        public SmallDrillWorkOrderTreeNode GetHistoryWorkOrderDetails(string orderId)
+        {
+            orderId = (orderId ?? string.Empty).Trim();
+            if (orderId.Length == 0) return null;
+
+            var wo = _db.Db.Queryable<wms_smalldrill_workorder>()
+                .Where(x => x.ORDERID == orderId
+                    && (x.STATUS == SmallDrillWorkOrderStateService.StatusCompleted
+                        || x.STATUS == SmallDrillWorkOrderStateService.StatusCancelled
+                        || x.STATUS == SmallDrillWorkOrderStateService.StatusForceClosed))
+                .First();
+            if (wo == null) return null;
+
+            var headers = QuerySmallDrillHeaders(orderId: orderId);
+            var tasks = _taskService.Query(t => t.TYPE == 2 && t.ENDTAXI == SmallDrillTarget
+                    && t.ORDERINFO != null && t.ORDERINFO.StartsWith(orderId + "-"))
+                .ToList();
+            var node = BuildWorkOrderNode(orderId, headers, tasks);
+            ApplyWorkOrderStatusFromMainTable(new List<SmallDrillWorkOrderTreeNode> { node });
+            node.ReadOnly = true;
+            node.Children?.ForEach(x => x.ReadOnly = true);
+            return node;
+        }
+
+        private static SmallDrillWorkOrderTreeNode ToHistoryNode(wms_smalldrill_workorder order)
+        {
+            string status = (order.STATUS ?? string.Empty).ToUpperInvariant();
+            string text = status == SmallDrillWorkOrderStateService.StatusCompleted ? "已完成"
+                : status == SmallDrillWorkOrderStateService.StatusCancelled ? "整单取消"
+                : status == SmallDrillWorkOrderStateService.StatusForceClosed ? "强制结案"
+                : status;
+            return new SmallDrillWorkOrderTreeNode
+            {
+                NodeId = order.ORDERID,
+                OrderId = order.ORDERID,
+                Workname = order.WORKNAME,
+                QueueStatus = status == SmallDrillWorkOrderStateService.StatusCompleted ? "completed" : "abnormal",
+                QueueStatusText = text,
+                CreateTime = order.CREATETIME,
+                DemandQty = order.DEMAND_QTY,
+                DoneTrays = order.DONE_QTY,
+                AbnormalTrays = order.ABNORMAL_QTY,
+                SkuCount = order.SKU_COUNT,
+                LastEditTime = order.LASTEDITTIME,
+                ReadOnly = true,
+                Children = new List<SmallDrillWorkOrderTreeNode>()
             };
         }
 
@@ -202,8 +295,10 @@ namespace TRXWMS.BILL.WCS
                     LocationCode = h.LOCATIONCODE,
                     Remark = h.REMARK,
                     CreateTime = h.CREATETIME,
+                    QuestFlag = h.QUESTFLAG,
+                    LastEditTime = h.LASTEDITTIME,
                     ReadOnly = readOnly,
-                    CanMarkAbnormal = !readOnly && (h.STATE == 0 || h.STATE == 2),
+                    CanMarkAbnormal = !readOnly && h.STATE >= 0 && h.STATE <= 2,
                     AlreadySwappedOut = alreadySwappedOut,
                     CanSwap = !readOnly && h.STATE == 5 && !alreadySwappedOut
                 };
@@ -223,7 +318,7 @@ namespace TRXWMS.BILL.WCS
             };
         }
 
-        public SmallDrillWorkOrderActionResult MarkTrayAbnormal(string orderId, int skuSeq, string container, string reason, string editor, string ip)
+        public SmallDrillWorkOrderActionResult MarkTrayAbnormal(string orderId, int skuSeq, string container, string reason, bool forceInTransit, string editor, string ip)
         {
             var result = new SmallDrillWorkOrderActionResult();
             orderId = (orderId ?? string.Empty).Trim();
@@ -271,13 +366,15 @@ namespace TRXWMS.BILL.WCS
                     return result;
                 }
 
-                if (header.STATE == 1)
+                // 强制异常是异常兜底：允许对“已下发WCS / 已出库(STATE=2)”的托盘标记异常并补料。
+                // 唯一保留的物理保护是“堆垛机执行中(STATE=1)”，需显式强制(forceInTransit)方放行（任务一并置异常）。
+                if (header.STATE == 1 && !forceInTransit)
                 {
-                    result.Message = "堆垛机执行中，请稍后再标记异常";
+                    result.Message = "该托盘堆垛机执行中，如确需强制异常请选择强制模式（任务将被置异常）";
                     return result;
                 }
 
-                if (header.STATE != 0 && header.STATE != 2)
+                if (header.STATE != 0 && header.STATE != 1 && header.STATE != 2)
                 {
                     result.Message = "当前状态不允许标记异常";
                     return result;
@@ -288,9 +385,11 @@ namespace TRXWMS.BILL.WCS
                 int taskAffected;
                 using (var transaction = DbTransactionScope.Begin())
                 {
-                    taskAffected = CancelTray(header, orderId, reason, editor, ref released, ref releasedNeedles);
+                    taskAffected = CancelTray(header, orderId, reason, editor, forceInTransit, ref released, ref releasedNeedles);
                     transaction.Commit();
                 }
+
+                RefreshAndSyncWorkOrderState(orderId);
 
                 result.AffectedCount = 1 + taskAffected;
                 result.Success = true;
@@ -319,10 +418,10 @@ namespace TRXWMS.BILL.WCS
             return result;
         }
 
-        private int CancelTray(wms_bill_putoutheader header, string orderId, string reason, string editor,
+        private int CancelTray(wms_bill_putoutheader header, string orderId, string reason, string editor, bool forceInTransit,
                                ref int releasedLocations, ref int releasedNeedles)
         {
-            int taskAffected = MarkTasksAbnormalForTray(orderId, header.SKUSEQ, header.CONTAINER, editor);
+            int taskAffected = MarkTasksAbnormalForTray(orderId, header.SKUSEQ, header.CONTAINER, editor, forceInTransit);
             UpdateAbnormalHeader(header, AbnormalTag + ":" + reason, editor);
 
             var db = _db.Db;
@@ -358,7 +457,7 @@ namespace TRXWMS.BILL.WCS
                 throw new InvalidOperationException("出库记录状态已变化，请刷新工单后重试。");
         }
 
-        private int MarkTasksAbnormalForTray(string orderId, int skuSeq, string container, string editor)
+        private int MarkTasksAbnormalForTray(string orderId, int skuSeq, string container, string editor, bool forceInTransit)
         {
             orderId = (orderId ?? string.Empty).Trim();
             container = (container ?? string.Empty).Trim();
@@ -384,7 +483,7 @@ SELECT STATE FROM wms_stocker_task
 WHERE TYPE = 2 AND ENDTAXI = @ENDTAXI AND CONTAINER = @CONTAINER
   AND SKUSEQ = @SKUSEQ AND STATE BETWEEN 0 AND 2
 FOR UPDATE", parameters);
-            if (tasks.Rows.Cast<DataRow>().Any(row => Convert.ToInt32(row["STATE"]) == 1))
+            if (!forceInTransit && tasks.Rows.Cast<DataRow>().Any(row => Convert.ToInt32(row["STATE"]) == 1))
                 throw new InvalidOperationException("存在堆垛机执行中的托盘，请稍后再取消。");
 
             string updateSql = @"
@@ -598,6 +697,8 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                     transaction.Commit();
                 }
 
+                new SmallDrillWorkOrderStateService(_db.Db).RefreshProgress(orderId);
+
                 result.Success = true;
                 result.NewContainer = newContainer;
                 result.AffectedCount = 1;
@@ -651,6 +752,7 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                     return result;
                 }
 
+                new SmallDrillWorkOrderStateService(_db.Db).SetCurrentSkuSeq(orderId, nextSkuSeq, editor);
                 int activated = ActivatePendingTasksToNormal(orderId, nextSkuSeq, editor);
                 if (activated == 0)
                 {
@@ -689,11 +791,12 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                 {
                     if (!string.IsNullOrEmpty(currentOrderId) && HasBlockingWork(currentOrderId, null))
                     {
-                        result.Message = "当前工单仍有未完成且未标记异常的托盘，请先处理";
+                        result.Message = string.Format("当前工单 {0} 仍有未完成且未标记异常的托盘，请先处理", currentOrderId);
                     }
                     else if (HasOtherExecutingWorkOrder(currentOrderId, orderGroups))
                     {
-                        result.Message = "已有其他工单处于执行中，无法重复开启";
+                        string blockingOrderId = FindOtherExecutingWorkOrderId(currentOrderId, orderGroups);
+                        result.Message = string.Format("已有其他工单 {0} 处于执行中，无法重复开启", blockingOrderId ?? currentOrderId);
                     }
                     else
                     {
@@ -713,6 +816,26 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                 {
                     result.Message = "等待队列中没有可开启的下一工单";
                     return result;
+                }
+
+                var stateSvc = new SmallDrillWorkOrderStateService(_db.Db);
+                var activeWo = stateSvc.GetActive();
+                if (activeWo != null && !OrderIdEquals(activeWo.ORDERID, nextOrderId))
+                {
+                    result.Message = string.Format("工单 {0} 正在进行中，请先整单取消或完成后再开启下一工单", activeWo.ORDERID);
+                    return result;
+                }
+                if (stateSvc.GetByOrderId(nextOrderId) != null)
+                {
+                    if (!stateSvc.TryActivate(nextOrderId, 1, editor))
+                    {
+                        result.Message = "已有其它工单正在进行中，无法重复开启";
+                        return result;
+                    }
+                }
+                else
+                {
+                    stateSvc.EnsureOnDispatch(nextOrderId, nextOrderId, 0, true);
                 }
 
                 int activated = ActivatePendingTasksToNormal(nextOrderId, 1, editor);
@@ -795,13 +918,16 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                     var db = _db.Db;
                     foreach (var header in awaitingSwapHeaders.OrderBy(h => h.ID))
                     {
-                        taskAffected += MarkTasksAbnormalForTray(orderId, header.SKUSEQ, header.CONTAINER, editor);
+                        taskAffected += MarkTasksAbnormalForTray(orderId, header.SKUSEQ, header.CONTAINER, editor, false);
                         UpdateAbnormalHeader(header, AbnormalTag + ":" + reason, editor);
                         OutboundCancellationStore.ReleaseAbnormalReservation(db, header, editor);
                         headerAffected++;
                     }
                     transaction.Commit();
                 }
+
+                // 主表权威：强制结案，记录时间/操作人/原因并释放单活名额
+                new SmallDrillWorkOrderStateService(_db.Db).ForceClose(orderId, editor, reason);
 
                 result.Success = true;
                 result.AffectedCount = headerAffected;
@@ -821,7 +947,7 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
             return result;
         }
 
-        public SmallDrillWorkOrderActionResult CancelCurrentSpec(string orderId, int skuSeq, string reason, string editor, string ip)
+        public SmallDrillWorkOrderActionResult CancelCurrentSpec(string orderId, int skuSeq, string reason, bool confirmWcsCompleted, string editor, string ip)
         {
             var result = new SmallDrillWorkOrderActionResult();
             orderId = (orderId ?? string.Empty).Trim();
@@ -836,7 +962,7 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                     return result;
                 }
 
-                result = MarkPendingTraysAbnormal(orderId, skuSeq, reason, editor, ip, "小钻工单-取消当前规格");
+                result = MarkPendingTraysAbnormal(orderId, skuSeq, reason, confirmWcsCompleted, editor, ip, "小钻工单-取消当前规格");
             }
             catch (Exception ex)
             {
@@ -883,9 +1009,44 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                     return result;
                 }
 
-                if (orderHeaders.Any(h => h.STATE == 1))
+                // 整单取消只允许所有单头均为“未下发（STATE=0 + QUESTFLAG=0，且关联任务 STATE=0）”时执行。
+                // STATE=1 在途、STATE=2 已到站/WCS已完成、QUESTFLAG=1 已下发，均阻止整单取消。
+                var blockedHeaders = new List<string>();
+                var cancelableHeaders = new List<wms_bill_putoutheader>();
+                foreach (var header in orderHeaders.OrderBy(h => h.ID))
                 {
-                    result.Message = "存在堆垛机执行中的托盘，请稍后再取消";
+                    var taskRows = _db.Db.Ado.GetDataTable(@"
+SELECT ID, STATE
+FROM wms_stocker_task
+WHERE TYPE=2 AND ENDTAXI=@TARGET AND CONTAINER=@CONTAINER
+  AND SOURCEORDER=@SOURCEORDER AND SKUSEQ=@SKUSEQ
+  AND ORDERINFO LIKE @ORDERPREFIX", new List<SugarParameter>
+                    {
+                        new SugarParameter("@TARGET", SmallDrillTarget),
+                        new SugarParameter("@CONTAINER", header.CONTAINER),
+                        new SugarParameter("@SOURCEORDER", header.SOURCEORDER),
+                        new SugarParameter("@SKUSEQ", header.SKUSEQ),
+                        new SugarParameter("@ORDERPREFIX", orderId + "-%")
+                    });
+
+                    bool taskOk = taskRows != null && taskRows.Rows.Count == 1
+                        && Convert.ToInt32(taskRows.Rows[0]["STATE"]) == 0;
+
+                    if (header.STATE == 0 && header.QUESTFLAG == 0 && taskOk)
+                    {
+                        cancelableHeaders.Add(header);
+                    }
+                    else
+                    {
+                        blockedHeaders.Add(header.CONTAINER + "(STATE=" + header.STATE
+                            + ", QUESTFLAG=" + header.QUESTFLAG + ")");
+                    }
+                }
+
+                if (cancelableHeaders.Count == 0)
+                {
+                    result.Message = "整单取消失败：没有可取消的未下发托盘。"
+                        + (blockedHeaders.Count > 0 ? " 阻止的托盘：" + string.Join(",", blockedHeaders) : string.Empty);
                     return result;
                 }
 
@@ -895,18 +1056,106 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                 int releasedNeedles = 0;
                 using (var transaction = DbTransactionScope.Begin())
                 {
-                    foreach (var header in orderHeaders.Where(h => h.STATE == 0 || h.STATE == 2).OrderBy(h => h.ID))
-                    {
-                        taskAffected += CancelTray(header, orderId, reason, editor, ref released, ref releasedNeedles);
-                        headerAffected++;
-                    }
-
                     var db = _db.Db;
-                    foreach (var header in orderHeaders.Where(h => h.STATE == 5).OrderBy(h => h.ID))
-                        releasedNeedles += OutboundCancellationStore.ReleaseAbnormalReservation(db, header, editor);
+                    foreach (var header in cancelableHeaders.OrderBy(h => h.ID))
+                    {
+                        var pendingTasks = db.Ado.GetDataTable(@"
+SELECT ID, STATE
+FROM wms_stocker_task
+WHERE TYPE=2 AND ENDTAXI=@ENDTAXI AND CONTAINER=@CONTAINER
+  AND SOURCEORDER=@SOURCEORDER AND SKUSEQ=@SKUSEQ
+  AND ORDERINFO LIKE @ORDERPREFIX
+FOR UPDATE", new List<SugarParameter>
+                        {
+                            new SugarParameter("@ENDTAXI", SmallDrillTarget),
+                            new SugarParameter("@CONTAINER", header.CONTAINER),
+                            new SugarParameter("@SOURCEORDER", header.SOURCEORDER),
+                            new SugarParameter("@SKUSEQ", header.SKUSEQ),
+                            new SugarParameter("@ORDERPREFIX", orderId + "-%")
+                        });
+
+                        if (pendingTasks == null || pendingTasks.Rows.Count != 1)
+                            throw new InvalidOperationException("托盘 " + header.CONTAINER + " 关联堆垛机任务缺失或不唯一");
+                        if (Convert.ToInt32(pendingTasks.Rows[0]["STATE"]) != 0)
+                            throw new InvalidOperationException("托盘 " + header.CONTAINER + " 关联任务已下发或状态已变化");
+
+                        var lockedHeader = db.Ado.GetDataTable(@"
+SELECT ID
+FROM wms_bill_putoutheader
+WHERE ID=@ID AND ORDERID=@ORDERID AND SKUSEQ=@SKUSEQ
+  AND TARGET='1002' AND STATE=0 AND IFNULL(QUESTFLAG,0)=0
+FOR UPDATE", new List<SugarParameter>
+                        {
+                            new SugarParameter("@ID", header.ID),
+                            new SugarParameter("@ORDERID", orderId),
+                            new SugarParameter("@SKUSEQ", header.SKUSEQ)
+                        });
+                        if (lockedHeader == null || lockedHeader.Rows.Count != 1)
+                            throw new InvalidOperationException("托盘 " + header.CONTAINER + " 出库单已下发 WCS 或状态已变化");
+
+                        int updatedTasks = db.Ado.ExecuteCommand(@"
+UPDATE wms_stocker_task
+SET STATE=5,
+    LASTEDITOR=@EDITOR,
+    LASTEDITTIME=NOW(),
+    TASKMODE=CASE WHEN UPPER(IFNULL(TASKMODE,''))='NORMAL' THEN 'PRE_FETCH' ELSE TASKMODE END
+WHERE ID=@TASKID AND TYPE=2 AND ENDTAXI=@ENDTAXI AND CONTAINER=@CONTAINER
+  AND SOURCEORDER=@SOURCEORDER AND SKUSEQ=@SKUSEQ
+  AND ORDERINFO LIKE @ORDERPREFIX AND STATE=0", new List<SugarParameter>
+                        {
+                            new SugarParameter("@EDITOR", editor),
+                            new SugarParameter("@TASKID", pendingTasks.Rows[0]["ID"]),
+                            new SugarParameter("@ENDTAXI", SmallDrillTarget),
+                            new SugarParameter("@CONTAINER", header.CONTAINER),
+                            new SugarParameter("@SOURCEORDER", header.SOURCEORDER),
+                            new SugarParameter("@SKUSEQ", header.SKUSEQ),
+                            new SugarParameter("@ORDERPREFIX", orderId + "-%")
+                        });
+                        if (updatedTasks != pendingTasks.Rows.Count)
+                            throw new InvalidOperationException("托盘 " + header.CONTAINER + " 堆垛机任务已被 WCS 领取，请刷新后重试");
+
+                        string remark = AppendRemarkTag(header.REMARK, AbnormalTag + ":整单取消:" + reason);
+                        int updatedHeader = db.Ado.ExecuteCommand(@"
+UPDATE wms_bill_putoutheader
+SET STATE=5, REMARK=@REMARK, LASTEDITOR=@EDITOR, LASTEDITTIME=NOW()
+WHERE ID=@ID AND ORDERID=@ORDERID AND SKUSEQ=@SKUSEQ
+  AND TARGET='1002' AND STATE=0 AND IFNULL(QUESTFLAG,0)=0", new List<SugarParameter>
+                        {
+                            new SugarParameter("@REMARK", remark),
+                            new SugarParameter("@EDITOR", editor),
+                            new SugarParameter("@ID", header.ID),
+                            new SugarParameter("@ORDERID", orderId),
+                            new SugarParameter("@SKUSEQ", header.SKUSEQ)
+                        });
+                        if (updatedHeader != 1)
+                            throw new InvalidOperationException("托盘 " + header.CONTAINER + " 出库单已下发 WCS 或状态已变化");
+
+                        if (!OutboundCancellationStore.ReleaseLocation(db, header, editor))
+                            throw new InvalidOperationException("托盘 " + header.CONTAINER + " 原库位出库占用未能释放");
+                        int releasedForHeader = NeedleReservationStore.ReleaseForPutout(
+                            db, header.CONTAINER, header.ID, header.ORDERID, editor);
+
+                        headerAffected++;
+                        taskAffected += updatedTasks;
+                        released++;
+                        releasedNeedles += releasedForHeader;
+                    }
 
                     transaction.Commit();
                 }
+
+                if (blockedHeaders.Count > 0)
+                {
+                    result.Success = false;
+                    result.Message = "整单取消未完全执行：有未下发托盘已取消，但以下托盘因已下发或在途未被取消，请先处理后再操作："
+                        + string.Join(",", blockedHeaders)
+                        + "。部分已取消的托盘资源已释放，工单仍保持进行中。";
+                    LOGService.WriteOperateLogT(result.Message, "小钻工单-整单取消（部分）", ip ?? string.Empty);
+                    return result;
+                }
+
+                // 主表权威：整单取消，记录时间/操作人/原因并释放单活名额
+                new SmallDrillWorkOrderStateService(_db.Db).Cancel(orderId, editor, reason);
 
                 result.Success = true;
                 result.AffectedCount = headerAffected;
@@ -929,33 +1178,142 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
             return result;
         }
 
-        private SmallDrillWorkOrderActionResult MarkPendingTraysAbnormal(string orderId, int skuSeq, string reason, string editor, string ip, string logTitle)
+        private SmallDrillWorkOrderActionResult MarkPendingTraysAbnormal(string orderId, int skuSeq, string reason, bool confirmWcsCompleted, string editor, string ip, string logTitle)
         {
             var result = new SmallDrillWorkOrderActionResult();
+            var specHeaders = _putoutHeaderService.Query(h =>
+                    h.ORDERID == orderId
+                    && h.SKUSEQ == skuSeq
+                    && h.REMARK != null
+                    && h.REMARK.Contains(SmallDrillRemark)
+                    && h.TARGET == SmallDrillTarget
+                    && (h.STATE == 0 || h.STATE == 1 || h.STATE == 2))
+                .OrderBy(h => h.ID)
+                .ToList();
+
+            var wcsCompletedHeaders = new List<wms_bill_putoutheader>();
+            var inProgressContainers = new List<string>();
+            var inconsistentContainers = new List<string>();
+            foreach (var candidate in specHeaders)
+            {
+                var taskRows = _db.Db.Ado.GetDataTable(@"
+SELECT ID, STATE
+FROM wms_stocker_task
+WHERE TYPE=2 AND ENDTAXI=@TARGET AND CONTAINER=@CONTAINER
+  AND SOURCEORDER=@SOURCEORDER AND SKUSEQ=@SKUSEQ
+  AND ORDERINFO LIKE @ORDERPREFIX
+ORDER BY CREATETIME DESC", new List<SugarParameter>
+                {
+                    new SugarParameter("@TARGET", SmallDrillTarget),
+                    new SugarParameter("@CONTAINER", candidate.CONTAINER),
+                    new SugarParameter("@SOURCEORDER", candidate.SOURCEORDER),
+                    new SugarParameter("@SKUSEQ", skuSeq),
+                    new SugarParameter("@ORDERPREFIX", orderId + "-%")
+                });
+                if (taskRows == null || taskRows.Rows.Count != 1)
+                {
+                    if (candidate.STATE == 0 || candidate.STATE == 1 || candidate.STATE == 2)
+                        inconsistentContainers.Add(candidate.CONTAINER + "(任务缺失或不唯一)");
+                    continue;
+                }
+
+                int taskState = Convert.ToInt32(taskRows.Rows[0]["STATE"]);
+                if (IsWcsCompletedPackingExcluded(candidate.REMARK))
+                    continue;
+                if (candidate.STATE == 2 && candidate.QUESTFLAG == 1 && taskState == 2)
+                {
+                    wcsCompletedHeaders.Add(candidate);
+                }
+                else if (candidate.STATE == 1 || taskState == 1
+                    || candidate.QUESTFLAG == 1 && (candidate.STATE != 2 || taskState != 2)
+                    || candidate.STATE == 2)
+                {
+                    inProgressContainers.Add(candidate.CONTAINER);
+                }
+            }
+
+            result.CancelableNotDispatchedCount = specHeaders.Count(h => h.STATE == 0 && h.QUESTFLAG == 0);
+            result.WcsCompletedCount = wcsCompletedHeaders.Count;
+            result.WcsInProgressCount = inProgressContainers.Count;
+            result.WcsCompletedContainers = wcsCompletedHeaders.Select(h => h.CONTAINER).ToList();
+            int confirmedExcluded = 0;
+            if (inProgressContainers.Count > 0 || inconsistentContainers.Count > 0)
+            {
+                result.Success = false;
+                result.Message = "当前规格存在 WCS 在途或单据/任务状态不一致的托盘，不能取消或推进。"
+                    + (inProgressContainers.Count > 0 ? "在途：" + string.Join(",", inProgressContainers.Distinct()) + "。" : string.Empty)
+                    + (inconsistentContainers.Count > 0 ? "异常：" + string.Join(",", inconsistentContainers.Distinct()) + "。" : string.Empty);
+                return result;
+            }
+            if (wcsCompletedHeaders.Count > 0 && !confirmWcsCompleted)
+            {
+                result.RequiresConfirmation = true;
+                result.Success = false;
+                result.Message = "发现已下发 WCS 且已完成出库的盒子。请确认这些在途盒子已经处理完成；确认后会从当前规格组盘需求中排除。盒子不会恢复库存或库位。";
+                return result;
+            }
+
+            if (confirmWcsCompleted)
+            {
+                foreach (var completedHeader in wcsCompletedHeaders)
+                {
+                    using (var transaction = DbTransactionScope.Begin())
+                    {
+                        var db = _db.Db;
+                        var lockedTask = db.Ado.GetDataTable(@"
+SELECT ID
+FROM wms_stocker_task
+WHERE TYPE=2 AND ENDTAXI=@TARGET AND CONTAINER=@CONTAINER
+  AND SOURCEORDER=@SOURCEORDER AND SKUSEQ=@SKUSEQ AND STATE=2
+  AND ORDERINFO LIKE @ORDERPREFIX
+FOR UPDATE", new List<SugarParameter>
+                        {
+                            new SugarParameter("@TARGET", SmallDrillTarget),
+                            new SugarParameter("@CONTAINER", completedHeader.CONTAINER),
+                            new SugarParameter("@SOURCEORDER", completedHeader.SOURCEORDER),
+                            new SugarParameter("@SKUSEQ", skuSeq),
+                            new SugarParameter("@ORDERPREFIX", orderId + "-%")
+                        });
+                        if (lockedTask == null || lockedTask.Rows.Count != 1)
+                            throw new InvalidOperationException("已完成 WCS 任务状态变化或不唯一，请刷新后重试");
+
+                        string completedRemark = AppendRemarkTag(completedHeader.REMARK, WcsCompletedPackingExcludedTag + ":" + editor + ":" + reason);
+                        int marked = db.Ado.ExecuteCommand(@"
+UPDATE wms_bill_putoutheader
+SET REMARK=@REMARK, LASTEDITOR=@EDITOR, LASTEDITTIME=NOW()
+WHERE ID=@ID AND ORDERID=@ORDERID AND SKUSEQ=@SKUSEQ AND TARGET='1002'
+  AND STATE=2 AND QUESTFLAG=1 AND IFNULL(REMARK,'') NOT LIKE CONCAT('%',@EXCLUDED,'%')", new List<SugarParameter>
+                        {
+                            new SugarParameter("@REMARK", completedRemark),
+                            new SugarParameter("@EDITOR", editor),
+                            new SugarParameter("@ID", completedHeader.ID),
+                            new SugarParameter("@ORDERID", orderId),
+                            new SugarParameter("@SKUSEQ", skuSeq),
+                            new SugarParameter("@EXCLUDED", WcsCompletedPackingExcludedTag)
+                        });
+                        if (marked != 1)
+                            throw new InvalidOperationException("已完成 WCS 出库单状态变化或已被确认处理，请刷新后重试");
+
+                        transaction.Commit();
+                        confirmedExcluded++;
+                    }
+                }
+            }
+
             var headers = _putoutHeaderService.Query(h =>
                     h.ORDERID == orderId
                     && h.SKUSEQ == skuSeq
                     && h.REMARK != null
                     && h.REMARK.Contains(SmallDrillRemark)
                     && h.TARGET == SmallDrillTarget
-                    && (h.STATE == 0 || h.STATE == 2))
+                    && h.STATE == 0
+                    && (h.QUESTFLAG == 0 || h.QUESTFLAG == null))
+                .OrderBy(h => h.ID)
                 .ToList();
 
-            if (headers.Count == 0)
+            if (headers.Count == 0 && wcsCompletedHeaders.Count == 0)
             {
-                result.Message = "当前规格没有可取消的未完成托盘";
-                return result;
-            }
-
-            if (_putoutHeaderService.Query(h =>
-                    h.ORDERID == orderId
-                    && h.SKUSEQ == skuSeq
-                    && h.REMARK != null
-                    && h.REMARK.Contains(SmallDrillRemark)
-                    && h.TARGET == SmallDrillTarget
-                    && h.STATE == 1).Any())
-            {
-                result.Message = "存在堆垛机执行中的托盘，请稍后再取消";
+                result.Message = "当前规格没有可取消的未下发托盘或可确认排除的 WCS 已完成托盘";
                 return result;
             }
 
@@ -963,26 +1321,180 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
             int taskAffected = 0;
             int released = 0;
             int releasedNeedles = 0;
-            using (var transaction = DbTransactionScope.Begin())
+            int skipped = 0;
+            var skipReasons = new List<string>();
+
+            foreach (var header in headers)
             {
-                foreach (var header in headers.OrderBy(h => h.ID))
+                try
                 {
-                    taskAffected += CancelTray(header, orderId, reason, editor, ref released, ref releasedNeedles);
-                    headerAffected++;
+                    using (var transaction = DbTransactionScope.Begin())
+                    {
+                        var db = _db.Db;
+                        var pendingTasks = db.Ado.GetDataTable(@"
+SELECT ID, STATE
+FROM wms_stocker_task
+WHERE TYPE=2 AND ENDTAXI=@ENDTAXI AND CONTAINER=@CONTAINER
+  AND SOURCEORDER=@SOURCEORDER AND SKUSEQ=@SKUSEQ
+  AND ORDERINFO LIKE @ORDERPREFIX
+FOR UPDATE", new List<SugarParameter>
+                        {
+                            new SugarParameter("@ENDTAXI", SmallDrillTarget),
+                            new SugarParameter("@CONTAINER", header.CONTAINER),
+                            new SugarParameter("@SOURCEORDER", header.SOURCEORDER),
+                            new SugarParameter("@SKUSEQ", skuSeq),
+                            new SugarParameter("@ORDERPREFIX", orderId + "-%")
+                        });
+
+                        if (pendingTasks == null || pendingTasks.Rows.Count != 1)
+                            throw new InvalidOperationException("关联堆垛机任务缺失或不唯一");
+                        if (Convert.ToInt32(pendingTasks.Rows[0]["STATE"]) != 0)
+                            throw new InvalidOperationException("关联任务已下发或状态已变化");
+
+                        var lockedHeader = db.Ado.GetDataTable(@"
+SELECT ID
+FROM wms_bill_putoutheader
+WHERE ID=@ID AND ORDERID=@ORDERID AND SKUSEQ=@SKUSEQ
+  AND TARGET='1002' AND STATE=0 AND IFNULL(QUESTFLAG,0)=0
+FOR UPDATE", new List<SugarParameter>
+                        {
+                            new SugarParameter("@ID", header.ID),
+                            new SugarParameter("@ORDERID", orderId),
+                            new SugarParameter("@SKUSEQ", skuSeq)
+                        });
+                        if (lockedHeader == null || lockedHeader.Rows.Count != 1)
+                            throw new InvalidOperationException("出库单已下发 WCS 或状态已变化");
+
+                        int updatedTasks = db.Ado.ExecuteCommand(@"
+UPDATE wms_stocker_task
+SET STATE=5,
+    LASTEDITOR=@EDITOR,
+    LASTEDITTIME=NOW(),
+    TASKMODE=CASE WHEN UPPER(IFNULL(TASKMODE,''))='NORMAL' THEN 'PRE_FETCH' ELSE TASKMODE END
+WHERE ID=@TASKID AND TYPE=2 AND ENDTAXI=@ENDTAXI AND CONTAINER=@CONTAINER
+  AND SOURCEORDER=@SOURCEORDER AND SKUSEQ=@SKUSEQ
+  AND ORDERINFO LIKE @ORDERPREFIX AND STATE=0", new List<SugarParameter>
+                        {
+                            new SugarParameter("@EDITOR", editor),
+                            new SugarParameter("@TASKID", pendingTasks.Rows[0]["ID"]),
+                            new SugarParameter("@ENDTAXI", SmallDrillTarget),
+                            new SugarParameter("@CONTAINER", header.CONTAINER),
+                            new SugarParameter("@SOURCEORDER", header.SOURCEORDER),
+                            new SugarParameter("@SKUSEQ", skuSeq),
+                            new SugarParameter("@ORDERPREFIX", orderId + "-%")
+                        });
+                        if (updatedTasks != pendingTasks.Rows.Count)
+                            throw new InvalidOperationException("堆垛机任务已被 WCS 领取，请刷新后重试");
+
+                        string remark = AppendRemarkTag(header.REMARK, AbnormalTag + ":取消当前规格:" + reason);
+                        int updatedHeader = db.Ado.ExecuteCommand(@"
+UPDATE wms_bill_putoutheader
+SET STATE=5, REMARK=@REMARK, LASTEDITOR=@EDITOR, LASTEDITTIME=NOW()
+WHERE ID=@ID AND ORDERID=@ORDERID AND SKUSEQ=@SKUSEQ
+  AND TARGET='1002' AND STATE=0 AND IFNULL(QUESTFLAG,0)=0", new List<SugarParameter>
+                        {
+                            new SugarParameter("@REMARK", remark),
+                            new SugarParameter("@EDITOR", editor),
+                            new SugarParameter("@ID", header.ID),
+                            new SugarParameter("@ORDERID", orderId),
+                            new SugarParameter("@SKUSEQ", skuSeq)
+                        });
+                        if (updatedHeader != 1)
+                            throw new InvalidOperationException("出库单已下发 WCS 或状态已变化");
+
+                        if (!OutboundCancellationStore.ReleaseLocation(db, header, editor))
+                            throw new InvalidOperationException("原库位出库占用未能释放，请检查库存和库位状态");
+                        int releasedForHeader = NeedleReservationStore.ReleaseForPutout(
+                            db, header.CONTAINER, header.ID, header.ORDERID, editor);
+
+                        transaction.Commit();
+                        headerAffected++;
+                        taskAffected += updatedTasks;
+                        released++;
+                        releasedNeedles += releasedForHeader;
+                    }
                 }
-                transaction.Commit();
+                catch (Exception ex)
+                {
+                    skipped++;
+                    if (skipReasons.Count < 3)
+                        skipReasons.Add(header.CONTAINER + "：" + ex.Message);
+                }
+            }
+
+            result.AffectedCount = headerAffected;
+            result.SkippedCount = skipped;
+            result.ReleasedLocations = released;
+            result.ReleasedNeedles = releasedNeedles;
+            if (headerAffected == 0 && confirmedExcluded == 0)
+            {
+                result.Success = false;
+                result.Message = "没有托盘取消成功。" + string.Join("；", skipReasons);
+                return result;
+            }
+
+            var stateSvc = new SmallDrillWorkOrderStateService(_db.Db);
+            stateSvc.RefreshProgress(orderId);
+            var orderHeaders = QuerySmallDrillHeaders(orderId: orderId);
+            var orderTasks = QuerySmallDrillTasks(orderInfoPrefix: orderId + "-");
+            var excludedTaskKeys = new HashSet<string>(orderHeaders
+                .Where(h => IsWcsCompletedPackingExcluded(h.REMARK))
+                .Select(h => (h.CONTAINER ?? string.Empty) + "|" + h.SKUSEQ), StringComparer.OrdinalIgnoreCase);
+            bool IsTaskExcluded(wms_stocker_task task)
+            {
+                return excludedTaskKeys.Contains((task.CONTAINER ?? string.Empty) + "|" + task.SKUSEQ);
+            }
+            bool hasRemainingHeaderWork = orderHeaders.Any(h => !IsWcsCompletedPackingExcluded(h.REMARK) && h.STATE >= 0 && h.STATE <= 2);
+            bool hasRemainingTaskWork = orderTasks.Any(t => !IsTaskExcluded(t) && t.STATE >= 0 && t.STATE <= 2);
+            bool hasAwaitingSwap = orderHeaders.Any(IsAbnormalAwaitingSwapHeader);
+            var currentSpecHeaders = orderHeaders.Where(h => h.SKUSEQ == skuSeq).ToList();
+            var currentSpecTasks = orderTasks.Where(t => t.SKUSEQ == skuSeq).ToList();
+            bool hasCurrentSpecWork = currentSpecHeaders.Any(h => !IsWcsCompletedPackingExcluded(h.REMARK) && h.STATE >= 0 && h.STATE <= 2)
+                || currentSpecTasks.Any(t => !IsTaskExcluded(t) && t.STATE >= 0 && t.STATE <= 2);
+            bool hasNextSpec = orderHeaders.Any(h => h.SKUSEQ > skuSeq
+                && h.STATE >= 0 && h.STATE <= 2
+                && !IsReplacementRemark(h.REMARK)
+                && !IsWcsCompletedPackingExcluded(h.REMARK));
+
+            if (!hasCurrentSpecWork && hasNextSpec && !hasAwaitingSwap)
+            {
+                int nextSkuSeq = orderHeaders
+                    .Where(h => h.SKUSEQ > skuSeq && h.STATE >= 0 && h.STATE <= 2
+                        && !IsReplacementRemark(h.REMARK)
+                        && !IsWcsCompletedPackingExcluded(h.REMARK))
+                    .Select(h => h.SKUSEQ)
+                    .DefaultIfEmpty(0)
+                    .Min();
+                stateSvc.SetCurrentSkuSeq(orderId, nextSkuSeq, editor);
+                int activated = ActivatePendingTasksToNormal(orderId, nextSkuSeq, editor);
+                if (activated > 0)
+                {
+                    result.NextSkuSeq = nextSkuSeq;
+                    stateSvc.SyncRunningSubState(orderId);
+                }
+            }
+            else if (!hasRemainingHeaderWork && !hasRemainingTaskWork && !hasAwaitingSwap)
+            {
+                stateSvc.Cancel(orderId, editor, reason);
+                var next = ActivateNextWorkOrder(orderId, editor, ip);
+                result.NextOrderId = next.Success ? next.NextOrderId : string.Empty;
+            }
+            else
+            {
+                stateSvc.SyncRunningSubState(orderId);
             }
 
             result.Success = true;
-            result.AffectedCount = headerAffected;
-            result.ReleasedLocations = released;
             result.Message = string.Format(
-                "规格 SKUSEQ={0} 已取消：标记异常 {1} 个托盘，更新任务 {2} 条，释放库位 {3} 个，解除单针预占 {4} 支",
-                skuSeq,
-                headerAffected,
-                taskAffected,
-                released,
-                releasedNeedles);
+                "规格 SKUSEQ={0} 未下发托盘取消成功 {1} 个，已下发且完成后人工确认排除 {2} 个，跳过 {3} 个；更新任务 {4} 条，释放库位 {5} 个，解除单针预占 {6} 支。",
+                skuSeq, headerAffected, confirmedExcluded, skipped, taskAffected, released, releasedNeedles);
+            if (skipReasons.Count > 0)
+                result.Message += "跳过原因：" + string.Join("；", skipReasons);
+            if (!string.IsNullOrEmpty(result.NextOrderId))
+                result.Message += "已自动开启下一工单 " + result.NextOrderId + "。";
+            else if (hasNextSpec || hasRemainingHeaderWork || hasRemainingTaskWork || hasAwaitingSwap)
+                result.Message += "工单仍有后续规格、在途任务或待换料异常，保持进行中。";
+
             LOGService.WriteOperateLogT(result.Message, logTitle, ip ?? string.Empty);
             return result;
         }
@@ -1013,9 +1525,9 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                         Spec = list.Select(x => x.SOURCEORDER).FirstOrDefault(s => !string.IsNullOrWhiteSpace(s)) ?? string.Empty,
                         DemandQty = GetDemandQty(list),
                         ActiveQty = GetActiveQty(list),
-                        DoneTrays = list.Count(x => x.STATE == 3),
-                        AbnormalTrays = list.Count(x => x.STATE == 5),
-                        PendingTrays = list.Count(x => x.STATE >= 0 && x.STATE <= 2),
+                        DoneTrays = list.Count(x => !IsWcsCompletedPackingExcluded(x.REMARK) && x.STATE == 3),
+                        AbnormalTrays = list.Count(x => !IsWcsCompletedPackingExcluded(x.REMARK) && x.STATE == 5),
+                        PendingTrays = list.Count(x => !IsWcsCompletedPackingExcluded(x.REMARK) && x.STATE >= 0 && x.STATE <= 2),
                         CreateTime = orderTasks.Where(t => t.SKUSEQ == g.Key).Any()
                             ? orderTasks.Where(t => t.SKUSEQ == g.Key).Min(t => t.CREATETIME)
                             : list.Min(x => x.CREATETIME)
@@ -1023,9 +1535,9 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                 })
                 .ToList();
 
-            int pendingTrays = headers.Count(h => h.STATE >= 0 && h.STATE <= 2);
-            int doneTrays = headers.Count(h => h.STATE == 3);
-            int abnormalTrays = headers.Count(h => h.STATE == 5);
+            int pendingTrays = headers.Count(h => !IsWcsCompletedPackingExcluded(h.REMARK) && h.STATE >= 0 && h.STATE <= 2);
+            int doneTrays = headers.Count(h => !IsWcsCompletedPackingExcluded(h.REMARK) && h.STATE == 3);
+            int abnormalTrays = headers.Count(h => !IsWcsCompletedPackingExcluded(h.REMARK) && h.STATE == 5);
             string queueStatus = ResolveQueueStatus(headers, orderTasks, pendingTrays, doneTrays, abnormalTrays);
 
             return new SmallDrillWorkOrderTreeNode
@@ -1089,12 +1601,14 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
 
         private static int GetDemandQty(List<wms_bill_putoutheader> specHeaders)
         {
-            return specHeaders.Count(h => !IsReplacementRemark(h.REMARK));
+            return specHeaders.Count(h => !IsReplacementRemark(h.REMARK)
+                && !IsWcsCompletedPackingExcluded(h.REMARK));
         }
 
         private static int GetActiveQty(List<wms_bill_putoutheader> specHeaders)
         {
-            return specHeaders.Count(h => h.STATE >= 0 && h.STATE <= 3);
+            return specHeaders.Count(h => !IsWcsCompletedPackingExcluded(h.REMARK)
+                && h.STATE >= 0 && h.STATE <= 3);
         }
 
         private static bool CanSwapWithinDemand(List<wms_bill_putoutheader> specHeaders, int demandQty)
@@ -1107,6 +1621,12 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
         private static bool IsReplacementRemark(string remark)
         {
             return !string.IsNullOrEmpty(remark) && remark.Contains(ReplacementTag);
+        }
+
+        private static bool IsWcsCompletedPackingExcluded(string remark)
+        {
+            return !string.IsNullOrEmpty(remark)
+                && remark.IndexOf(WcsCompletedPackingExcludedTag, StringComparison.Ordinal) >= 0;
         }
 
         private static string ParseReplacedContainer(string remark)
@@ -1409,7 +1929,8 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                     && h.REMARK.Contains(SmallDrillRemark)
                     && h.TARGET == SmallDrillTarget
                     && h.STATE >= 0
-                    && h.STATE <= 2)
+                    && h.STATE <= 2
+                    && !h.REMARK.Contains(WcsCompletedPackingExcludedTag))
                 .ToList();
 
             _stateRowsByOrder = stateRows
@@ -1511,7 +2032,8 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                 && header.STATE == 5
                 && !IsReplacementRemark(header.REMARK)
                 && !HasSwappedOutRemark(header.REMARK)
-                && !IsClosureAbnormalRemark(header.REMARK);
+                && !IsClosureAbnormalRemark(header.REMARK)
+                && !IsWcsCompletedPackingExcluded(header.REMARK);
         }
 
         private static bool HasSwappedOutRemark(string remark)
@@ -1556,8 +2078,143 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
             }
         }
 
+        /// <summary>
+        /// 进行中(ACTIVE/ABNORMAL)的工单可能早于列表时间窗，强制补入其出库头，保证页面 Active 区不丢单。
+        /// </summary>
+        private void EnsureRunningOrdersIncluded(ref List<wms_bill_putoutheader> headers)
+        {
+            if (headers == null)
+            {
+                headers = new List<wms_bill_putoutheader>();
+            }
+
+            var runningIds = _db.Db.Queryable<wms_smalldrill_workorder>()
+                .Where(x => x.STATUS == "ACTIVE" || x.STATUS == "ABNORMAL")
+                .ToList()
+                .Select(x => (x.ORDERID ?? string.Empty).Trim())
+                .Where(id => id.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (runningIds.Count == 0)
+            {
+                return;
+            }
+
+            var present = new HashSet<string>(
+                headers.Where(h => !string.IsNullOrWhiteSpace(h.ORDERID)).Select(h => h.ORDERID.Trim()),
+                StringComparer.OrdinalIgnoreCase);
+            var missing = runningIds.Where(id => !present.Contains(id)).ToList();
+            if (missing.Count == 0)
+            {
+                return;
+            }
+
+            var extra = _putoutHeaderService.Query(h =>
+                    h.ORDERID != null && h.ORDERID != ""
+                    && missing.Contains(h.ORDERID)
+                    && h.REMARK != null
+                    && h.REMARK.Contains(SmallDrillRemark)
+                    && h.TARGET == SmallDrillTarget)
+                .ToList();
+            if (extra.Count > 0)
+            {
+                headers = headers.Concat(extra).ToList();
+            }
+        }
+
+        /// <summary>
+        /// 用主表状态覆盖工单节点状态（主表权威）。无主表行的历史工单保留实时计算结果（回填前兼容）。
+        /// CANCELLED / FORCECLOSED 归入历史区（abnormal），文案体现原语义。
+        /// </summary>
+        private void ApplyWorkOrderStatusFromMainTable(List<SmallDrillWorkOrderTreeNode> orderGroups)
+        {
+            if (orderGroups == null || orderGroups.Count == 0)
+            {
+                return;
+            }
+
+            var orderIds = orderGroups
+                .Select(n => (n.OrderId ?? string.Empty).Trim())
+                .Where(id => id.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (orderIds.Count == 0)
+            {
+                return;
+            }
+
+            var rows = _db.Db.Queryable<wms_smalldrill_workorder>()
+                .Where(x => orderIds.Contains(x.ORDERID))
+                .ToList();
+            if (rows.Count == 0)
+            {
+                return;
+            }
+
+            var map = rows
+                .GroupBy(r => (r.ORDERID ?? string.Empty).Trim(), StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.LASTEDITTIME).First(), StringComparer.OrdinalIgnoreCase);
+
+            foreach (var node in orderGroups)
+            {
+                wms_smalldrill_workorder wo;
+                if (!map.TryGetValue((node.OrderId ?? string.Empty).Trim(), out wo) || wo == null)
+                {
+                    continue;
+                }
+
+                node.SkuCount = wo.SKU_COUNT;
+                node.LastEditTime = wo.LASTEDITTIME;
+                switch ((wo.STATUS ?? string.Empty).Trim().ToUpperInvariant())
+                {
+                    case "ACTIVE":
+                        node.QueueStatus = "active";
+                        node.QueueStatusText = MapQueueStatusText("active");
+                        break;
+                    case "ABNORMAL":
+                        node.QueueStatus = "active";
+                        node.QueueStatusText = "进行中(待换料)";
+                        break;
+                    case "WAITING":
+                        node.QueueStatus = "waiting";
+                        node.QueueStatusText = MapQueueStatusText("waiting");
+                        break;
+                    case "COMPLETED":
+                        node.QueueStatus = "completed";
+                        node.QueueStatusText = MapQueueStatusText("completed");
+                        break;
+                    case "CANCELLED":
+                        node.QueueStatus = "abnormal";
+                        node.QueueStatusText = "整单取消";
+                        break;
+                    case "FORCECLOSED":
+                        node.QueueStatus = "abnormal";
+                        node.QueueStatusText = "强制结案";
+                        break;
+                }
+            }
+        }
+
+        private void RefreshAndSyncWorkOrderState(string orderId)
+        {
+            var svc = new SmallDrillWorkOrderStateService(_db.Db);
+            svc.RefreshProgress(orderId);
+            svc.SyncRunningSubState(orderId);
+        }
+
         private string ResolveCurrentOrderId(List<SmallDrillWorkOrderTreeNode> orders, List<wms_stocker_task> tasks)
         {
+            // 主表权威：只认主表中 ACTIVE/ABNORMAL 的工单为“进行中”
+            var activeWo = _db.Db.Queryable<wms_smalldrill_workorder>()
+                .Where(x => x.STATUS == "ACTIVE" || x.STATUS == "ABNORMAL")
+                .OrderBy(x => x.ACTIVATED_TIME)
+                .First();
+            if (activeWo != null && !string.IsNullOrWhiteSpace(activeWo.ORDERID))
+            {
+                return activeWo.ORDERID.Trim();
+            }
+
+            // 兼容：主表无执行中记录（历史未回填/刚完成等待开启）时，回退到节点/任务推导
             var active = orders
                 .Where(s => s.QueueStatus == "active")
                 .OrderByDescending(n => n.CreateTime)
@@ -1565,25 +2222,6 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
             if (active != null)
             {
                 return active.OrderId;
-            }
-
-            foreach (var node in orders.OrderBy(n => n.CreateTime))
-            {
-                if (node.QueueStatus == "completed"
-                    && node.DoneTrays > 0
-                    && !HasBlockingWork(node.OrderId, null)
-                    && HasWaitingWorkOrders(node.OrderId))
-                {
-                    return node.OrderId;
-                }
-            }
-
-            foreach (var node in orders.OrderBy(n => n.CreateTime))
-            {
-                if (node.QueueStatus == "waiting" && (node.DoneTrays > 0 || node.AbnormalTrays > 0))
-                {
-                    return node.OrderId;
-                }
             }
 
             return tasks
@@ -1607,8 +2245,12 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
             var orderHeaders = headers
                 .Where(h => string.Equals((h.ORDERID ?? string.Empty).Trim(), orderId.Trim(), StringComparison.OrdinalIgnoreCase))
                 .ToList();
+            var excludedTaskKeys = new HashSet<string>(orderHeaders
+                .Where(h => IsWcsCompletedPackingExcluded(h.REMARK))
+                .Select(h => (h.CONTAINER ?? string.Empty) + "|" + h.SKUSEQ), StringComparer.OrdinalIgnoreCase);
             var orderTasks = tasks.Where(t =>
-                t.ORDERINFO != null && t.ORDERINFO.StartsWith(orderId + "-", StringComparison.Ordinal)).ToList();
+                t.ORDERINFO != null && t.ORDERINFO.StartsWith(orderId + "-", StringComparison.Ordinal)
+                && !excludedTaskKeys.Contains((t.CONTAINER ?? string.Empty) + "|" + t.SKUSEQ)).ToList();
 
             int? fromTask = orderTasks
                 .Where(t => string.Equals(t.TASKMODE, "NORMAL", StringComparison.OrdinalIgnoreCase) && t.STATE >= 0 && t.STATE <= 2)
@@ -1622,7 +2264,7 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
             }
 
             int? fromHeader = orderHeaders
-                .Where(h => h.STATE >= 1 && h.STATE <= 2)
+                .Where(h => !IsWcsCompletedPackingExcluded(h.REMARK) && h.STATE >= 1 && h.STATE <= 2)
                 .OrderBy(h => h.SKUSEQ)
                 .Select(h => (int?)h.SKUSEQ)
                 .FirstOrDefault();
@@ -1791,6 +2433,11 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
         private string FindOtherExecutingWorkOrderId(string currentOrderId, List<SmallDrillWorkOrderTreeNode> orderGroups = null)
         {
             currentOrderId = (currentOrderId ?? string.Empty).Trim();
+
+            // 主表权威：已终止（完成/取消/强制结案）的工单即便残留 STATE 1/2 单头或 NORMAL 任务，
+            // 也不应被视为“执行中”，避免历史未清理数据阻塞“开启下一工单”。
+            var closedOrderIds = GetTerminallyClosedOrderIds();
+
             var normalTasks = _taskService
                 .Query(t =>
                     t.TYPE == 2
@@ -1812,6 +2459,11 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                     }
 
                     if (string.Equals(node.QueueStatus, "waiting", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (closedOrderIds.Contains((node.OrderId ?? string.Empty).Trim()))
                     {
                         continue;
                     }
@@ -1856,6 +2508,11 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                         continue;
                     }
 
+                    if (closedOrderIds.Contains((orderId ?? string.Empty).Trim()))
+                    {
+                        continue;
+                    }
+
                     if (HasPutoutHeaderInProgress(orderId))
                     {
                         return orderId;
@@ -1871,6 +2528,11 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                 .Where(id => !string.IsNullOrWhiteSpace(id) && !OrderIdEquals(id, currentOrderId))
                 .Distinct(StringComparer.OrdinalIgnoreCase))
             {
+                if (closedOrderIds.Contains((orderId ?? string.Empty).Trim()))
+                {
+                    continue;
+                }
+
                 if (HasPutoutHeaderInProgress(orderId))
                 {
                     return orderId;
@@ -1883,6 +2545,22 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// 主表中已终止（完成/取消/强制结案）的工单号集合，其残留数据不再视为执行中。
+        /// </summary>
+        private HashSet<string> GetTerminallyClosedOrderIds()
+        {
+            var ids = _db.Db.Queryable<wms_smalldrill_workorder>()
+                .Where(x => x.STATUS == SmallDrillWorkOrderStateService.StatusCompleted
+                    || x.STATUS == SmallDrillWorkOrderStateService.StatusCancelled
+                    || x.STATUS == SmallDrillWorkOrderStateService.StatusForceClosed)
+                .ToList()
+                .Select(x => (x.ORDERID ?? string.Empty).Trim())
+                .Where(id => id.Length > 0)
+                .ToList();
+            return new HashSet<string>(ids, StringComparer.OrdinalIgnoreCase);
         }
 
         private static bool IsTerminalQueueStatus(string queueStatus)
@@ -1954,6 +2632,9 @@ VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYS
                 .Select(g => BuildWorkOrderNode(g.Key, g.ToList(), tasks))
                 .OrderBy(n => n.CreateTime)
                 .ToList();
+
+            // 用主表状态覆盖节点状态，确保强制结案/取消等已终止的工单不会被误判为"执行中"，从而阻塞"开启下一工单"。
+            ApplyWorkOrderStatusFromMainTable(_builtGroupCache);
 
             return _builtGroupCache;
         }
@@ -2234,6 +2915,146 @@ LIMIT 1",
                 case 5: return "异常";
                 default: return "未知(" + state + ")";
             }
+        }
+
+        /// <summary>
+        /// 诊断并修复卡住的进行中工单：主表为 ACTIVE/ABNORMAL，但实际已无任何待处理/在途工作。
+        /// dryRun=true 只诊断预览；dryRun=false 执行修复并记录日志。
+        /// </summary>
+        public SmallDrillStuckOrderDiagnoseResult DiagnoseStuckOrders(bool dryRun, string editor, string ip)
+        {
+            var result = new SmallDrillStuckOrderDiagnoseResult
+            {
+                DryRun = dryRun,
+                Details = new List<SmallDrillStuckOrderDiagnoseItem>(),
+                UnrepairableDetails = new List<SmallDrillStuckOrderDiagnoseItem>()
+            };
+
+            editor = string.IsNullOrWhiteSpace(editor) ? "工单诊断" : editor.Trim();
+
+            var runningOrders = _db.Db.Queryable<wms_smalldrill_workorder>()
+                .Where(x => x.STATUS == SmallDrillWorkOrderStateService.StatusActive
+                    || x.STATUS == SmallDrillWorkOrderStateService.StatusAbnormal)
+                .OrderBy(x => x.CREATETIME)
+                .ToList();
+            result.TotalChecked = runningOrders.Count;
+
+            foreach (var wo in runningOrders)
+            {
+                string orderId = (wo.ORDERID ?? string.Empty).Trim();
+                if (orderId.Length == 0) continue;
+
+                var headers = _putoutHeaderService.Query(h =>
+                        h.ORDERID == orderId
+                        && h.REMARK != null
+                        && h.REMARK.Contains(SmallDrillRemark)
+                        && h.TARGET == SmallDrillTarget)
+                    .ToList();
+
+                var item = new SmallDrillStuckOrderDiagnoseItem
+                {
+                    OrderId = orderId,
+                    OldStatus = wo.STATUS,
+                    HeaderCount = headers.Count,
+                    CancelledHeaderCount = headers.Count(h => h.STATE == 5),
+                    DoneHeaderCount = headers.Count(h => h.STATE == 3),
+                    PendingHeaderCount = headers.Count(h => h.STATE >= 0 && h.STATE <= 2)
+                };
+
+                var tasks = _taskService.Query(t =>
+                        t.TYPE == 2
+                        && t.ENDTAXI == SmallDrillTarget
+                        && t.ORDERINFO != null
+                        && t.ORDERINFO.StartsWith(orderId + "-"))
+                    .ToList();
+
+                bool hasPendingHeader = item.PendingHeaderCount > 0;
+                bool hasInProgressTask = tasks.Any(t => t.STATE == 0 || t.STATE == 1);
+                bool hasAwaitingSwap = headers.Any(IsAbnormalAwaitingSwapHeader);
+
+                if (hasPendingHeader)
+                {
+                    item.Repairable = false;
+                    item.Reason = string.Format("仍有 {0} 个未完成托盘（STATE 0/1/2），不可自动结案", item.PendingHeaderCount);
+                    result.UnrepairableDetails.Add(item);
+                    continue;
+                }
+
+                if (hasInProgressTask)
+                {
+                    item.Repairable = false;
+                    item.Reason = "仍有在途堆垛机任务（STATE 0/1），不可自动结案";
+                    result.UnrepairableDetails.Add(item);
+                    continue;
+                }
+
+                if (hasAwaitingSwap)
+                {
+                    item.Repairable = false;
+                    item.Reason = "存在待换料异常托盘，不可自动结案";
+                    result.UnrepairableDetails.Add(item);
+                    continue;
+                }
+
+                string newStatus;
+                string reason;
+                if (item.DoneHeaderCount > 0 && item.CancelledHeaderCount == 0)
+                {
+                    newStatus = SmallDrillWorkOrderStateService.StatusCompleted;
+                    reason = string.Format("所有 {0} 个托盘已装盘完成", item.DoneHeaderCount);
+                }
+                else if (item.CancelledHeaderCount > 0 && item.DoneHeaderCount == 0)
+                {
+                    newStatus = SmallDrillWorkOrderStateService.StatusCancelled;
+                    reason = string.Format("所有 {0} 个托盘已取消", item.CancelledHeaderCount);
+                }
+                else if (item.CancelledHeaderCount > 0)
+                {
+                    newStatus = SmallDrillWorkOrderStateService.StatusCancelled;
+                    reason = string.Format("已完成 {0}、已取消 {1}，无待处理托盘", item.DoneHeaderCount, item.CancelledHeaderCount);
+                }
+                else
+                {
+                    newStatus = SmallDrillWorkOrderStateService.StatusCancelled;
+                    reason = "工单无任何出库单头，自动结案";
+                }
+
+                item.NewStatus = newStatus;
+                item.Reason = reason;
+                item.Repairable = true;
+                result.RepairableCount++;
+                result.Details.Add(item);
+
+                if (dryRun)
+                {
+                    continue;
+                }
+
+                var stateSvc = new SmallDrillWorkOrderStateService(_db.Db);
+                if (string.Equals(newStatus, SmallDrillWorkOrderStateService.StatusCompleted, StringComparison.OrdinalIgnoreCase))
+                {
+                    stateSvc.Complete(orderId, editor);
+                }
+                else
+                {
+                    stateSvc.Cancel(orderId, editor, "卡住工单自动诊断修复：" + reason);
+                }
+
+                result.RepairedCount++;
+                LOGService.WriteOperateLogT(
+                    string.Format("工单 {0} 自动修复：{1} -> {2}；原因：{3}", orderId, item.OldStatus, newStatus, reason),
+                    "小钻工单-诊断工单状态",
+                    ip ?? string.Empty);
+            }
+
+            result.UnrepairableCount = result.UnrepairableDetails.Count;
+            result.Message = dryRun
+                ? string.Format("诊断完成（预览）：检查 {0} 个进行中工单，可修复 {1} 个，不可修复 {2} 个",
+                    result.TotalChecked, result.RepairableCount, result.UnrepairableCount)
+                : string.Format("诊断完成：检查 {0} 个进行中工单，已修复 {1} 个，不可修复 {2} 个",
+                    result.TotalChecked, result.RepairedCount, result.UnrepairableCount);
+
+            return result;
         }
     }
 }
