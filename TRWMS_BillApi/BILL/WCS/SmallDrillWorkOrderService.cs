@@ -633,65 +633,29 @@ WHERE TYPE = 2
                 {
                     var db = _db.Db;
                     UpdateAbnormalHeader(abnormalHeader, "已换料", editor);
-
-                    int claimed = db.Ado.ExecuteCommand(@"
-UPDATE wms_base_location SET OUTENABLED=0
- WHERE LOCATIONCODE=@LOCATION AND CONTAINER=@CONTAINER AND OUTENABLED=1 AND ISAVIALABLE=0",
-                        new List<SugarParameter>
-                        {
-                            new SugarParameter("@LOCATION", location),
-                            new SugarParameter("@CONTAINER", newContainer)
-                        });
-                    if (claimed != 1)
-                        throw new InvalidOperationException("补配托盘的库位状态已变化，请刷新后重试。");
-
-                    NeedleService.ReserveReplacementContainer(db, newContainer, abnormalContainer, orderId, SmallDrillTarget, editor);
-
-                    string headerId = Guid.NewGuid().ToString("D");
                     string headerRemark = BuildReplacementRemark(abnormalHeader, abnormalContainer);
 
-                    db.Ado.ExecuteCommand(@"
-INSERT INTO wms_bill_putoutheader (ID,ZONECODE,SOURCEORDER,CONTAINER,CONTAINERTYPE,QUESTFLAG,STATE,TARGET,LOCATIONCODE,ENABLED,REMARK,CREATOR,CREATETIME,SKUSEQ,ORDERID)
-VALUES(@ID,'101',@SOURCEORDER,@CONTAINER,'0',0,0,'1002',@LOCATION,1,@REMARK,@CREATOR,SYSDATE(),@SKUSEQ,@ORDERID)",
-                        new List<SugarParameter>
-                        {
-                            new SugarParameter("@ID", headerId),
-                            new SugarParameter("@SOURCEORDER", actualSourceOrder),
-                            new SugarParameter("@CONTAINER", newContainer),
-                            new SugarParameter("@LOCATION", location),
-                            new SugarParameter("@REMARK", headerRemark),
-                            new SugarParameter("@CREATOR", editor),
-                            new SugarParameter("@SKUSEQ", skuSeq),
-                            new SugarParameter("@ORDERID", orderId)
-                        });
-
-                    db.Ado.ExecuteCommand(@"
-INSERT INTO wms_bill_putoutbody (ID,HEADERID,ITEMCODE,LOT,TASK_NO_SN,CREATOR,CREATETIME)
-VALUES(@ID,@HEADERID,@ITEMCODE,'','',@CREATOR,SYSDATE())",
-                        new List<SugarParameter>
-                        {
-                            new SugarParameter("@ID", Guid.NewGuid().ToString("D")),
-                            new SugarParameter("@HEADERID", headerId),
-                            new SugarParameter("@ITEMCODE", actualSourceOrder),
-                            new SugarParameter("@CREATOR", editor)
-                        });
-
-                    string taskId = Guid.NewGuid().ToString("D");
-                    db.Ado.ExecuteCommand(@"
-INSERT INTO wms_stocker_task (ID,CODE,ENDTAXI,CONTAINER,STARTTAXI,TYPE,STARTTIME,ZONECODE,SOURCEORDER,PRIORITY,STATE,CREATETIME,CREATOR,LASTEDITOR,LASTEDITTIME,SKUSEQ,TASKMODE,ORDERINFO,WORKNAME)
-VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,2,0,SYSDATE(),@CREATOR,@CREATOR,SYSDATE(),@SKUSEQ,'NORMAL',@ORDERINFO,@WORKNAME)",
-                        new List<SugarParameter>
-                        {
-                            new SugarParameter("@ID", taskId),
-                            new SugarParameter("@CODE", taskId),
-                            new SugarParameter("@CONTAINER", newContainer),
-                            new SugarParameter("@START", location),
-                            new SugarParameter("@SOURCEORDER", actualSourceOrder),
-                            new SugarParameter("@CREATOR", editor),
-                            new SugarParameter("@SKUSEQ", skuSeq),
-                            new SugarParameter("@ORDERINFO", orderInfo),
-                            new SugarParameter("@WORKNAME", workname)
-                        });
+                    OutboundCreationService.ClaimAndCreate(new OutboundCreateCommand
+                    {
+                        Db = db,
+                        ZoneCode = "101",
+                        SourceOrder = actualSourceOrder,
+                        LocationCode = location,
+                        Container = newContainer,
+                        Target = SmallDrillTarget,
+                        Remark = headerRemark,
+                        HeaderCreator = editor,
+                        Priority = 2,
+                        SkuSeq = skuSeq,
+                        OrderId = orderId,
+                        TaskMode = "NORMAL",
+                        OrderInfo = orderInfo,
+                        WorkName = workname,
+                        TaskCreator = editor,
+                        ReserveNeedles = true,
+                        ReserveOrderId = orderId,
+                        ReplacementAbnormalContainer = abnormalContainer
+                    });
 
                     OutboundCancellationStore.ReleaseAbnormalReservation(db, abnormalHeader, editor);
                     transaction.Commit();
@@ -2735,89 +2699,10 @@ WHERE ID=@ID AND ORDERID=@ORDERID AND SKUSEQ=@SKUSEQ
 
         private DataTable SelectAvailableOutboundByGrindFallback(string requestedSourceOrder, int quantity)
         {
-            requestedSourceOrder = requestedSourceOrder?.Trim() ?? string.Empty;
-            if (quantity <= 0)
-            {
-                return EmptyLocationTable();
-            }
-
-            if (TryParseGrindSequence(requestedSourceOrder, out _, out int targetMc))
-            {
-                string sql = $@"
-SELECT LOCATIONCODE, CONTAINER, SOURCEORDER, TUNNELNUM
-FROM wms_base_location
-WHERE LEFT(SOURCEORDER, CHAR_LENGTH(@req) - 1) = LEFT(@req, CHAR_LENGTH(@req) - 1)
-  AND SOURCEORDER REGEXP '[0-9]$'
-  AND CAST(RIGHT(SOURCEORDER, 1) AS UNSIGNED) <= @targetMc
-  AND ENABLED = 1
-  AND OUTENABLED = 1
-  AND CONTAINER != ''
-  AND ISAVIALABLE = 0
-ORDER BY CAST(RIGHT(SOURCEORDER, 1) AS UNSIGNED) DESC, LASTEDITTIME ASC, LOCATIONCODE ASC
-LIMIT {quantity}";
-                return _db.Db.Ado.GetDataTable(sql, new List<SugarParameter>
-                {
-                    new SugarParameter("@req", requestedSourceOrder),
-                    new SugarParameter("@targetMc", targetMc)
-                });
-            }
-
-            string exactSql = $@"
-SELECT LOCATIONCODE, CONTAINER, SOURCEORDER, TUNNELNUM
-FROM wms_base_location
-WHERE SOURCEORDER = @SOURCEORDER
-  AND ENABLED = 1
-  AND OUTENABLED = 1
-  AND CONTAINER != ''
-  AND ISAVIALABLE = 0
-ORDER BY LASTEDITTIME ASC, LOCATIONCODE ASC
-LIMIT {quantity}";
-            return _db.Db.Ado.GetDataTable(exactSql, new SugarParameter("@SOURCEORDER", requestedSourceOrder));
+            return OutboundCreationService.SelectAvailableOutboundByGrindFallback(_db.Db, requestedSourceOrder, quantity);
         }
 
-        private static DataTable EmptyLocationTable()
-        {
-            return new DataTable();
-        }
 
-        private static bool TryParseGrindSequence(string sourceOrder, out string specBeforeGrind, out int targetMc)
-        {
-            specBeforeGrind = string.Empty;
-            targetMc = 0;
-            if (string.IsNullOrWhiteSpace(sourceOrder))
-            {
-                return false;
-            }
-
-            sourceOrder = sourceOrder.Trim();
-            Match match = Regex.Match(sourceOrder, @"\*M(\d+)$", RegexOptions.IgnoreCase);
-            if (match.Success)
-            {
-                targetMc = int.Parse(match.Groups[1].Value);
-                if (targetMc < 1)
-                {
-                    return false;
-                }
-
-                specBeforeGrind = sourceOrder.Substring(0, match.Index);
-                return true;
-            }
-
-            char lastChar = sourceOrder[sourceOrder.Length - 1];
-            if (!char.IsDigit(lastChar))
-            {
-                return false;
-            }
-
-            targetMc = lastChar - '0';
-            if (targetMc < 1 || targetMc > 9)
-            {
-                return false;
-            }
-
-            specBeforeGrind = sourceOrder.Substring(0, sourceOrder.Length - 1);
-            return true;
-        }
 
         #endregion
 

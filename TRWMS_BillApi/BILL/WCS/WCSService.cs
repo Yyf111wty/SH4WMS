@@ -59,6 +59,7 @@ namespace TRXWMS.BILL.WCS
         wms_bill_putoutheaderService serviceputoutheader = new wms_bill_putoutheaderService();
         wms_bill_inventorybookService serviceinventorybook = new wms_bill_inventorybookService();
         wms_stocker_taskService servicetask = new wms_stocker_taskService();
+        private const string SmallDrillTarget = "1002";
         public HttpContext context = HttpContext.Current;
 
         #region   暂时作废
@@ -2497,9 +2498,20 @@ UPDATE wms_stocker_task SET IMPLEMENTTIME=sysdate(),LASTEDITOR='WCS',LASTEDITTIM
         {
 
             ReslutJson reslutJson = new ReslutJson();
+            // ===== 性能诊断：分段耗时（定位 7-8 秒慢请求用，不影响业务结果） =====
+            Stopwatch totalWatch = Stopwatch.StartNew();
+            Stopwatch stageWatch = Stopwatch.StartNew();
+            StringBuilder timingTrace = new StringBuilder();
+            string timingTaskId = json["taskId"] == null ? string.Empty : json["taskId"].ToString();
+            string logSourceOrder = string.Empty;
+            string logWarehouseCode = string.Empty;
+            string logContainer = string.Empty;
+            string logStartTaxi = string.Empty;
+            string logEndTaxi = string.Empty;
+            int logType = -1;
             try
             {
-                string id = json["taskId"].ToString();
+                string id = timingTaskId;
                 //查询堆垛机任务情况
                 string sql = @"
 SELECT SOURCEORDER,CONTAINER,ZONECODE,STARTTAXI,ENDTAXI,TYPE,STATE FROM wms_stocker_task WHERE ID=@ID 
@@ -2508,11 +2520,13 @@ SELECT SOURCEORDER,CONTAINER,ZONECODE,STARTTAXI,ENDTAXI,TYPE,STATE FROM wms_stoc
                 {
                     new SugarParameter("@ID",id)
                 });
+                LapStage(stageWatch, timingTrace, "任务查询");
                 if (stockerTask != null && stockerTask.Rows.Count > 0)
                 {
                     int taskState = stockerTask.Rows[0]["STATE"].ObjToInt();
                     if (taskState == 2)
                     {
+                        WriteCompleteTimingLog("completeGrnRecord", id, totalWatch, timingTrace, "任务已完成(幂等返回)");
                         return new ReslutJson()
                         {
                             success = true,
@@ -2526,12 +2540,18 @@ SELECT SOURCEORDER,CONTAINER,ZONECODE,STARTTAXI,ENDTAXI,TYPE,STATE FROM wms_stoc
                     int type = stockerTask.Rows[0]["TYPE"].ObjToInt();
                     string startTaxi = stockerTask.Rows[0]["STARTTAXI"].ToString();
                     string container = stockerTask.Rows[0]["CONTAINER"].ToString();
+                    logSourceOrder = sourceOrder;
+                    logWarehouseCode = warehouseCode;
+                    logContainer = container;
+                    logStartTaxi = startTaxi;
+                    logEndTaxi = endTaxi;
+                    logType = type;
                     if (type == 1 || type == 3)
                     {
                         //冷藏库
                         if (warehouseCode != "401-1")
                         {
-                            reslutJson = completeEnterKu(sourceOrder, warehouseCode, container, endTaxi, id, ip);
+                            reslutJson = completeEnterKu(sourceOrder, warehouseCode, container, endTaxi, id, ip, stageWatch, timingTrace);
                         }
                         //else
                         //{
@@ -2545,7 +2565,7 @@ SELECT SOURCEORDER,CONTAINER,ZONECODE,STARTTAXI,ENDTAXI,TYPE,STATE FROM wms_stoc
                     }
                     else if (type == 2)
                     {
-                        reslutJson = completeOutKu(sourceOrder, warehouseCode, container, startTaxi, endTaxi, id, ip);
+                        reslutJson = completeOutKu(sourceOrder, warehouseCode, container, startTaxi, endTaxi, id, ip, stageWatch, timingTrace);
                     }
 
 
@@ -2558,9 +2578,22 @@ SELECT SOURCEORDER,CONTAINER,ZONECODE,STARTTAXI,ENDTAXI,TYPE,STATE FROM wms_stoc
                         success = false,
                         msg = "任务号无任务"
                     };
+                    try
+                    {
+                        LOGService.WriteOperateLogF(string.Format("堆垛机任务号:{0},原因:{1}", id, reslutJson.msg), "堆垛机任务完成", ip);
+                    }
+                    catch { }
                 }
 
+                if (!reslutJson.success)
+                {
+                    WriteWcsCompleteFailureLog("completeGrnRecord", "堆垛机任务完成上报", id, logSourceOrder, logContainer,
+                        logWarehouseCode, logStartTaxi, logEndTaxi, logType,
+                        string.IsNullOrWhiteSpace(reslutJson.msg) ? "任务类型不支持或处理失败" : reslutJson.msg,
+                        json, totalWatch, timingTrace, ip);
+                }
                 LOGService.WriteWcsRequestLog(context, json, reslutJson.msg, "堆垛机任务完成上报");
+                WriteCompleteTimingLog("completeGrnRecord", id, totalWatch, timingTrace, reslutJson.msg);
                 return reslutJson;
 
             }
@@ -2571,13 +2604,100 @@ SELECT SOURCEORDER,CONTAINER,ZONECODE,STARTTAXI,ENDTAXI,TYPE,STATE FROM wms_stoc
                     success = false,
                     msg = ex.Message,
                 };
-                LOGService.WriteOperateLogF(string.Format("堆垛机任务号:{0},原因:{1}", json["taskId"].ToString(), ex.ToString()), "堆垛机任务完成", ip);
-                LOGService.WriteWcsRequestLog(context, json, string.Format("堆垛机任务号:{0},原因:{1}", json["taskId"].ToString(), ex.ToString()), "堆垛机任务完成上报");
+                WriteWcsCompleteFailureLog("completeGrnRecord", "堆垛机任务完成上报", timingTaskId, logSourceOrder, logContainer,
+                    logWarehouseCode, logStartTaxi, logEndTaxi, logType, "异常:" + ex.Message,
+                    json, totalWatch, timingTrace, ip, ex.ToString());
+                try
+                {
+                    LOGService.WriteOperateLogF(string.Format("堆垛机任务号:{0},原因:{1}", timingTaskId, ex.ToString()), "堆垛机任务完成", ip);
+                }
+                catch { }
+                LOGService.WriteWcsRequestLog(context, json, string.Format("堆垛机任务号:{0},原因:{1}", timingTaskId, ex.ToString()), "堆垛机任务完成上报");
+                WriteCompleteTimingLog("completeGrnRecord", timingTaskId, totalWatch, timingTrace, "异常:" + ex.Message);
             }
             return reslutJson;
         }
 
+        /// <summary>
+        /// 记录单阶段耗时并重启计时（完成接口性能诊断，参数为空时为空操作）。
+        /// </summary>
+        private static void LapStage(Stopwatch watch, StringBuilder trace, string stage)
+        {
+            if (watch == null || trace == null)
+            {
+                return;
+            }
+            trace.Append(stage).Append('=').Append(watch.ElapsedMilliseconds).Append("ms; ");
+            watch.Restart();
+        }
 
+        /// <summary>
+        /// 分段耗时写 wms_log（type=完成接口耗时），日志写入失败不影响业务返回。
+        /// </summary>
+        private static void WriteCompleteTimingLog(string action, string taskId, Stopwatch totalWatch, StringBuilder trace, string result)
+        {
+            try
+            {
+                long totalMs = totalWatch == null ? -1 : totalWatch.ElapsedMilliseconds;
+                LOGService.WriteOperateLogT(
+                    string.Format("{0} 任务号={1} 总耗时={2}ms 结果={3} 阶段耗时: {4}",
+                        action, taskId, totalMs, result ?? string.Empty, trace == null ? string.Empty : trace.ToString()),
+                    "完成接口耗时", "WCS");
+            }
+            catch
+            {
+                // 诊断日志失败不影响业务
+            }
+        }
+
+        /// <summary>
+        /// WCS 完成上报执行失败时写操作审计日志（wms_operation_log），记录任务号/盒号/源单/库位等便于后续修复数据。
+        /// 日志写入失败不影响业务返回。
+        /// </summary>
+        private static void WriteWcsCompleteFailureLog(string action, string stage, string taskId, string sourceOrder,
+            string container, string warehouseCode, string startTaxi, string endTaxi, int type, string reason,
+            JObject requestJson, Stopwatch totalWatch, StringBuilder timingTrace, string ip,
+            string errorDetail = null, string dataBefore = null, JObject extraData = null)
+        {
+            try
+            {
+                var detail = new JObject
+                {
+                    ["action"] = action ?? string.Empty,
+                    ["stage"] = stage ?? string.Empty,
+                    ["taskId"] = taskId ?? string.Empty,
+                    ["sourceOrder"] = sourceOrder ?? string.Empty,
+                    ["container"] = container ?? string.Empty,
+                    ["warehouseCode"] = warehouseCode ?? string.Empty,
+                    ["startTaxi"] = startTaxi ?? string.Empty,
+                    ["endTaxi"] = endTaxi ?? string.Empty,
+                    ["type"] = type,
+                    ["reason"] = reason ?? string.Empty,
+                    ["durationMs"] = totalWatch == null ? -1 : totalWatch.ElapsedMilliseconds,
+                    ["timing"] = timingTrace == null ? string.Empty : timingTrace.ToString()
+                };
+                if (extraData != null)
+                {
+                    detail["extra"] = extraData;
+                }
+                string detailJson = detail.ToString(Newtonsoft.Json.Formatting.None);
+                OperationLogWriter.WriteWcsComplete(
+                    stage,
+                    false,
+                    requestJson == null ? string.Empty : requestJson.ToString(Newtonsoft.Json.Formatting.None),
+                    detailJson,
+                    string.IsNullOrWhiteSpace(errorDetail) ? reason : errorDetail,
+                    action,
+                    "WCS",
+                    ip ?? string.Empty,
+                    totalWatch == null ? 0 : (int)totalWatch.ElapsedMilliseconds,
+                    dataBefore);
+            }
+            catch
+            {
+                // 日志写入失败不影响业务返回
+            }
+        }
 
         /// <summary>
         /// 堆垛机任务完成  参数：任务号、任务类型、托盘号，返回值：成功失败
@@ -2589,9 +2709,16 @@ SELECT SOURCEORDER,CONTAINER,ZONECODE,STARTTAXI,ENDTAXI,TYPE,STATE FROM wms_stoc
         {
 
             ReslutJson reslutJson = new ReslutJson();
+            string logTaskId = json["taskId"] == null ? string.Empty : json["taskId"].ToString();
+            string logSourceOrder = string.Empty;
+            string logWarehouseCode = string.Empty;
+            string logContainer = string.Empty;
+            string logStartTaxi = string.Empty;
+            string logEndTaxi = string.Empty;
+            int logType = -1;
             try
             {
-                string id = json["taskId"].ToString();
+                string id = logTaskId;
                 string mymes = "";
                 //查询堆垛机任务情况
                 string sql = @"
@@ -2609,6 +2736,12 @@ SELECT SOURCEORDER,CONTAINER,ZONECODE,STARTTAXI,ENDTAXI,TYPE FROM wms_stocker_ta
                     int type = stockerTask.Rows[0]["TYPE"].ObjToInt();
                     string startTaxi = stockerTask.Rows[0]["STARTTAXI"].ToString();
                     string container = stockerTask.Rows[0]["CONTAINER"].ToString();
+                    logSourceOrder = sourceOrder;
+                    logWarehouseCode = warehouseCode;
+                    logContainer = container;
+                    logStartTaxi = startTaxi;
+                    logEndTaxi = endTaxi;
+                    logType = type;
 
                     if (type == 1 || type == 3)
                     {
@@ -2701,6 +2834,13 @@ SELECT SOURCEORDER,CONTAINER,ZONECODE,STARTTAXI,ENDTAXI,TYPE FROM wms_stocker_ta
                         msg = "任务号无任务"
                     };
                 }
+                if (!reslutJson.success)
+                {
+                    WriteWcsCompleteFailureLog("completeGrnRecordtest", "堆垛机任务完成上报(AGV)", logTaskId, logSourceOrder, logContainer,
+                        logWarehouseCode, logStartTaxi, logEndTaxi, logType,
+                        string.IsNullOrWhiteSpace(reslutJson.msg) ? "任务类型不支持或处理失败" : reslutJson.msg,
+                        json, null, null, ip);
+                }
                 return reslutJson;
 
             }
@@ -2711,7 +2851,14 @@ SELECT SOURCEORDER,CONTAINER,ZONECODE,STARTTAXI,ENDTAXI,TYPE FROM wms_stocker_ta
                     success = false,
                     msg = ex.Message,
                 };
-                LOGService.WriteOperateLogF(string.Format("堆垛机任务号:{0},原因:{1}", json["taskId"].ToString(), ex.ToString()), "堆垛机任务完成", ip);
+                WriteWcsCompleteFailureLog("completeGrnRecordtest", "堆垛机任务完成上报(AGV)", logTaskId, logSourceOrder, logContainer,
+                    logWarehouseCode, logStartTaxi, logEndTaxi, logType, "异常:" + ex.Message,
+                    json, null, null, ip, ex.ToString());
+                try
+                {
+                    LOGService.WriteOperateLogF(string.Format("堆垛机任务号:{0},原因:{1}", logTaskId, ex.ToString()), "堆垛机任务完成", ip);
+                }
+                catch { }
             }
             return reslutJson;
         }
@@ -2726,7 +2873,8 @@ SELECT SOURCEORDER,CONTAINER,ZONECODE,STARTTAXI,ENDTAXI,TYPE FROM wms_stocker_ta
         /// <param name="id"></param>
         /// <param name="ip"></param>
         /// <returns></returns>
-        public ReslutJson completeEnterKu(string sourceOrder, string warehouseCode, string container, string endTaxi, string id, string ip)
+        public ReslutJson completeEnterKu(string sourceOrder, string warehouseCode, string container, string endTaxi, string id, string ip,
+            Stopwatch stageWatch = null, StringBuilder timingTrace = null)
         {
 
             ReslutJson reslutJson = new ReslutJson();
@@ -2738,6 +2886,7 @@ SELECT SOURCEORDER,CONTAINER,ZONECODE,STARTTAXI,ENDTAXI,TYPE FROM wms_stocker_ta
                 {
                     int b = 0;
                     dbcontext.Db.Ado.BeginTran();
+                    LapStage(stageWatch, timingTrace, "入库-开启事务");
                     var containertype = "1";
                     //半成品库时
 
@@ -2755,6 +2904,7 @@ LASTEDITTIME = sysdate() WHERE ZONECODE=@ZONECODE  AND LOCATIONCODE=@LOCATIONCOD
                                         new SugarParameter("@ZONECODE",warehouseCode)
 
                                     });
+                        LapStage(stageWatch, timingTrace, "入库-更新库位");
 
                         //更新堆垛机状态
                         sql = @"
@@ -2764,6 +2914,7 @@ UPDATE wms_stocker_task SET STATE=2 ,FINISHTIME=sysdate(),LASTEDITOR='WCS' WHERE
                     new SugarParameter("@ID",id),
 
                 });
+                        LapStage(stageWatch, timingTrace, "入库-任务置完成");
                         //更新库存状态 空托盘入库不需更新库存
                         sql = @"
 SELECT ID,SOURCEORDER,CONTAINER ,CONTAINERTYPE,TASKTYPE
@@ -2772,6 +2923,7 @@ FROM wms_bill_putinbindingheader WHERE  CONTAINER=@CONTAINER AND LOCATIONCODE=@L
                                 new SugarParameter("@CONTAINER",container),
                                 new SugarParameter("@LOCATIONCODE",endTaxi),
                 });
+                        LapStage(stageWatch, timingTrace, "入库-查询头单");
                         var headid = Header.Rows[0][0].ToString();
                         var SUPPLIER = Header.Rows[0]["TASKTYPE"].ToString();
                         //更新入库单状态
@@ -2781,6 +2933,7 @@ FROM wms_bill_putinbindingheader WHERE  CONTAINER=@CONTAINER AND LOCATIONCODE=@L
 
                                  new SugarParameter("@ID",headid)
                 });
+                        LapStage(stageWatch, timingTrace, "入库-头单置完成");
                         //                        //更新入库单状态
                         //                        sql = @"
                         //UPDATE wms_bill_putinbindingheader SET STATE =2,FINISHTIME=sysdate() WHERE  CONTAINER=@CONTAINER AND LOCATIONCODE=@LOCATIONCODE  AND  QUESTFLAG=1 AND STATE=1
@@ -2804,17 +2957,19 @@ FROM wms_bill_putinbindingheader WHERE  CONTAINER=@CONTAINER AND LOCATIONCODE=@L
                         //                        var headid = bingID.Rows[0][0].ToString();
 
                         sql = @"
-SELECT *
+SELECT ITEMCODE,LOT,TASK_NO_SN
 FROM wms_bill_putinbindingbody 
 WHERE HEADERID=@HEADERID   ";
                         var bodylist = dbcontext.Db.Ado.GetDataTable(sql, new List<SugarParameter>() {
 
                                  new SugarParameter("@HEADERID",headid)
                 });
+                        LapStage(stageWatch, timingTrace, "入库-查询明细");
 
                         // ===== 单针改造：入库完成，本盒针 INBOUND_PENDING→AVAILABLE（历史盒无针数据自动跳过，返回 0） =====
                         // needleQty = 本盒实际翻转针数，用于同步库存台账 QTY 与入库单明细 QTY
                         int needleQty = NeedleService.MarkInboundComplete(dbcontext.Db, container, "WCS");
+                        LapStage(stageWatch, timingTrace, "入库-单针翻转");
                         if (needleQty > 0)
                         {
                             // 同步入库单明细 QTY = 盒内实际针数
@@ -2825,45 +2980,40 @@ WHERE HEADERID=@HEADERID   ";
                                 });
                         }
 
-                        //若有明细则添加
+                        //若有明细则添加（合并为单条批量 INSERT，减少事务内往返）
                         if (bodylist != null && bodylist.Rows.Count > 0)
                         {
-                            foreach (DataRow dr in bodylist.Rows)
+                            List<string> valueRows = new List<string>();
+                            List<SugarParameter> insertParams = new List<SugarParameter>();
+                            object qtyParam = needleQty > 0 ? (object)needleQty : DBNull.Value;
+                            for (int i = 0; i < bodylist.Rows.Count; i++)
                             {
-                                string myid = Guid.NewGuid().ToString("D");
-                                //string SOURCEORDER = dr["SOURCEORDER"].ToString();
-                                //string CONTAINER = dr["CONTAINER"].ToString();
-                                string ITEMCODE = dr["ITEMCODE"].ToString();
-                                string LOT = dr["LOT"].ToString();
-                                string TASK_NO_SN = dr["TASK_NO_SN"].ToString();
-                                //string QTY = dr["QTY"].ToString();
+                                DataRow dr = bodylist.Rows[i];
                                 // ===== 单针改造：库存台账 QTY 写入本盒实际针数（needleQty=0 为历史盒，QTY 维持 NULL 与旧行为一致） =====
-                                string insertsql = @"
-INSERT INTO wms_bill_inventorybook (ID,SOURCEORDER,BARCODE,ITEMNAME,ITEMCODE,LOT,QTY,REMARK,CREATOR,CREATETIME,SUPPLIERID)
-                       VALUES
-                       (@ID,@SOURCEORDER, @BARCODE,@ITEMNAME,@ITEMCODE,@LOT,@QTY,'','SAP',sysdate(),@SUPPLIERID)
-";
-                                dbcontext.Db.Ado.ExecuteCommand(insertsql, new List<SugarParameter>()
-                    {
-
-                        new SugarParameter("@ID",myid),
-                        new SugarParameter("@SOURCEORDER",sourceOrder),
-                        new SugarParameter("@BARCODE",container),
-                        new SugarParameter("@ITEMNAME",TASK_NO_SN),
-                        new SugarParameter("@ITEMCODE",ITEMCODE),
-                        new SugarParameter("@LOT",LOT),
-                        new SugarParameter("@QTY", needleQty > 0 ? (object)needleQty : DBNull.Value),
-                        new SugarParameter("@SUPPLIERID",SUPPLIER)
-                    });
+                                insertParams.Add(new SugarParameter("@ID" + i, Guid.NewGuid().ToString("D")));
+                                insertParams.Add(new SugarParameter("@ITEMNAME" + i, dr["TASK_NO_SN"].ToString()));
+                                insertParams.Add(new SugarParameter("@ITEMCODE" + i, dr["ITEMCODE"].ToString()));
+                                insertParams.Add(new SugarParameter("@LOT" + i, dr["LOT"].ToString()));
+                                insertParams.Add(new SugarParameter("@QTY" + i, qtyParam));
+                                valueRows.Add("(@ID" + i + ",@SOURCEORDER,@BARCODE,@ITEMNAME" + i + ",@ITEMCODE" + i +
+                                    ",@LOT" + i + ",@QTY" + i + ",'','SAP',sysdate(),@SUPPLIERID)");
                             }
-
+                            insertParams.Add(new SugarParameter("@SOURCEORDER", sourceOrder));
+                            insertParams.Add(new SugarParameter("@BARCODE", container));
+                            insertParams.Add(new SugarParameter("@SUPPLIERID", SUPPLIER));
+                            string insertsql = @"
+INSERT INTO wms_bill_inventorybook (ID,SOURCEORDER,BARCODE,ITEMNAME,ITEMCODE,LOT,QTY,REMARK,CREATOR,CREATETIME,SUPPLIERID)
+VALUES " + string.Join(",", valueRows.ToArray());
+                            dbcontext.Db.Ado.ExecuteCommand(insertsql, insertParams);
                         }
+                        LapStage(stageWatch, timingTrace, "入库-写台账");
 
 
                     }
 
 
                     dbcontext.Db.Ado.CommitTran();
+                    LapStage(stageWatch, timingTrace, "入库-提交事务");
                     //报工完成入库
 
                     reslutJson = new ReslutJson()
@@ -2910,13 +3060,15 @@ INSERT INTO wms_bill_inventorybook (ID,SOURCEORDER,BARCODE,ITEMNAME,ITEMCODE,LOT
         /// <param name="id"></param>
         /// <param name="ip"></param>
         /// <returns></returns>
-        public ReslutJson completeOutKu(string sourceOrder, string warehouseCode, string container, string startTaxi, string endTaxi, string id, string ip)
+        public ReslutJson completeOutKu(string sourceOrder, string warehouseCode, string container, string startTaxi, string endTaxi, string id, string ip,
+            Stopwatch stageWatch = null, StringBuilder timingTrace = null)
         {
 
             ReslutJson reslutJson = new ReslutJson();
             try
             {
                 string sql = "";
+                string completeLog = null;
                 try
                 {
                     int b = 0;
@@ -2926,14 +3078,23 @@ INSERT INTO wms_bill_inventorybook (ID,SOURCEORDER,BARCODE,ITEMNAME,ITEMCODE,LOT
                     // ===== 幂等保护 =====
                     // 同一个箱子因历史重复下发可能对应多条出库单，WCS 可能对同一完成事件重复上报。
                     // 若命中记录已全部完成（STATE=2），直接返回成功，不再重复删库存/释放库位，避免二次处理导致回滚卡单。
+                    // 依赖 idx_putout_route(SOURCEORDER,CONTAINER,LOCATIONCODE,TARGET)，避免全表扫描 16 万行头单表
                     var existHeaders = dbcontext.Db.Ado.GetDataTable(
-                        "SELECT STATE FROM wms_bill_putoutheader WHERE SOURCEORDER=@SOURCEORDER AND CONTAINER=@CONTAINER AND LOCATIONCODE=@LOCATIONCODE AND TARGET=@TARGET",
+                        "SELECT ID,ORDERID,STATE FROM wms_bill_putoutheader WHERE SOURCEORDER=@SOURCEORDER AND CONTAINER=@CONTAINER AND LOCATIONCODE=@LOCATIONCODE AND TARGET=@TARGET ORDER BY CREATETIME DESC",
                         new List<SugarParameter>() {
                             new SugarParameter("@SOURCEORDER", sourceOrder),
                             new SugarParameter("@CONTAINER", container),
                             new SugarParameter("@LOCATIONCODE", startTaxi),
                             new SugarParameter("@TARGET", endTaxi)
                         });
+                    LapStage(stageWatch, timingTrace, "出库-查头单");
+                    string firstHeaderId = string.Empty;
+                    string firstHeaderOrderId = string.Empty;
+                    if (existHeaders != null && existHeaders.Rows.Count > 0)
+                    {
+                        firstHeaderId = existHeaders.Rows[0]["ID"].ToString();
+                        firstHeaderOrderId = existHeaders.Rows[0]["ORDERID"] == DBNull.Value ? string.Empty : existHeaders.Rows[0]["ORDERID"].ToString();
+                    }
                     bool alreadyFinished = existHeaders != null && existHeaders.Rows.Count > 0;
                     if (alreadyFinished)
                     {
@@ -2964,6 +3125,7 @@ INSERT INTO wms_bill_inventorybook (ID,SOURCEORDER,BARCODE,ITEMNAME,ITEMCODE,LOT
                     }
 
                     dbcontext.Db.Ado.BeginTran();
+                    LapStage(stageWatch, timingTrace, "出库-开启事务");
                     #region  注释
                     //查询是否是盘点出库
                     //string IFCOUNT = "";
@@ -2995,12 +3157,16 @@ UPDATE wms_base_location  SET SOURCEORDER='',CONTAINER='',ISAVIALABLE=1,OUTENABL
                                      new SugarParameter("@ZONECODE","101"),
                                      new SugarParameter("@ORIGCONTAINER",container)
                                     });
+                        LapStage(stageWatch, timingTrace, "出库-清库位");
                         if (b == 0)
                         {
                             LOGService.WriteOperateLogF(
                                 string.Format("出库完成-清空库位0行(需核对,startTaxi与库位不匹配或库位已空):任务ID={0},盒号={1},起始库位={2},源单={3}",
                                     id, container, startTaxi, sourceOrder),
                                 "出库完成", ip);
+                            WriteWcsCompleteFailureLog("completeOutKu", "出库完成-清空库位0行", id, sourceOrder, container,
+                                warehouseCode, startTaxi, endTaxi, 2,
+                                "清空库位0行(需核对,startTaxi与库位不匹配或库位已空)", null, stageWatch, timingTrace, ip);
                         }
 
                         // 2) 更新堆垛机任务为完成（若任务曾被置异常 STATE=5，此处一并结束，恢复为完成态）
@@ -3011,32 +3177,56 @@ UPDATE wms_stocker_task SET STATE=2 ,FINISHTIME=sysdate(),LASTEDITOR='WCS' WHERE
                     new SugarParameter("@ID",id),
 
                 });
+                        LapStage(stageWatch, timingTrace, "出库-任务置完成");
                         if (a == 0)
                         {
                             LOGService.WriteOperateLogF(
                                 string.Format("出库完成-堆垛机任务置完成0行(需核对):任务ID={0},盒号={1},源单={2}",
                                     id, container, sourceOrder),
                                 "出库完成", ip);
+                            WriteWcsCompleteFailureLog("completeOutKu", "出库完成-堆垛机任务置完成0行", id, sourceOrder, container,
+                                warehouseCode, startTaxi, endTaxi, 2,
+                                "堆垛机任务置完成0行(需核对)", null, stageWatch, timingTrace, ip);
                         }
 
                         // 3) 更新出库单为完成（按 源单+容器+库位+目标 匹配）；若原为强制异常 STATE=5，先在备注记录“出库完成覆盖异常”再结束
+                        // 优化：按 idx_putout_route 索引取出命中行并 FOR UPDATE 锁定，再按主键 ID IN (...) 更新，
+                        // 避免无索引 UPDATE 扫描并锁住整张 16 万行头单表（原实现会导致并发完成互相等锁、响应 7-8 秒）
                         // 注意：REMARK 赋值必须放在 STATE 赋值之前，MySQL 才能读到原 STATE=5，否则 CASE 恒不成立
-                        sql = @"
-UPDATE wms_bill_putoutheader SET REMARK = CASE WHEN STATE=5 THEN CONCAT(IFNULL(REMARK,''),';出库完成覆盖异常@',DATE_FORMAT(NOW(),'%Y-%m-%d %H:%i:%s')) ELSE REMARK END,STATE =2,FINISHTIME=sysdate() WHERE SOURCEORDER=@SOURCEORDER AND CONTAINER=@CONTAINER AND LOCATIONCODE=@LOCATIONCODE  AND  TARGET=@TARGET
-";
-                        int c = dbcontext.Db.Ado.ExecuteCommand(sql, new List<SugarParameter>() {
-
+                        var lockedHeaders = dbcontext.Db.Ado.GetDataTable(
+                            "SELECT ID FROM wms_bill_putoutheader WHERE SOURCEORDER=@SOURCEORDER AND CONTAINER=@CONTAINER AND LOCATIONCODE=@LOCATIONCODE AND TARGET=@TARGET FOR UPDATE",
+                            new List<SugarParameter>() {
                                 new SugarParameter("@SOURCEORDER",sourceOrder),
-                                 new SugarParameter("@CONTAINER",container),
+                                new SugarParameter("@CONTAINER",container),
                                 new SugarParameter("@LOCATIONCODE",startTaxi),
-                                  new SugarParameter("@TARGET",endTaxi)
-                });
+                                new SugarParameter("@TARGET",endTaxi)
+                            });
+                        int c = 0;
+                        if (lockedHeaders != null && lockedHeaders.Rows.Count > 0)
+                        {
+                            List<string> headerIdParams = new List<string>();
+                            List<SugarParameter> headerIdArgs = new List<SugarParameter>();
+                            for (int i = 0; i < lockedHeaders.Rows.Count; i++)
+                            {
+                                string p = "@HID" + i;
+                                headerIdParams.Add(p);
+                                headerIdArgs.Add(new SugarParameter(p, lockedHeaders.Rows[i]["ID"].ToString()));
+                            }
+                            sql = @"
+UPDATE wms_bill_putoutheader SET REMARK = CASE WHEN STATE=5 THEN CONCAT(IFNULL(REMARK,''),';出库完成覆盖异常@',DATE_FORMAT(NOW(),'%Y-%m-%d %H:%i:%s')) ELSE REMARK END,STATE =2,FINISHTIME=sysdate() WHERE ID IN (" + string.Join(",", headerIdParams.ToArray()) + @")
+";
+                            c = dbcontext.Db.Ado.ExecuteCommand(sql, headerIdArgs);
+                        }
+                        LapStage(stageWatch, timingTrace, "出库-头单置完成");
                         if (c == 0)
                         {
                             LOGService.WriteOperateLogF(
                                 string.Format("出库完成-出库单置完成0行(需核对):盒号={0},源单={1},起始库位={2},目标={3},任务ID={4}",
                                     container, sourceOrder, startTaxi, endTaxi, id),
                                 "出库完成", ip);
+                            WriteWcsCompleteFailureLog("completeOutKu", "出库完成-出库单置完成0行", id, sourceOrder, container,
+                                warehouseCode, startTaxi, endTaxi, 2,
+                                "出库单置完成0行(需核对)", null, stageWatch, timingTrace, ip);
                         }
 
                         // 4) 删除库存
@@ -3049,12 +3239,11 @@ DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE
                                  new SugarParameter("@BARCODE",container)
 
                 });
+                        LapStage(stageWatch, timingTrace, "出库-删台账");
 
-                        LOGService.WriteOperateLogT(
-                            string.Format("出库完成事务:任务ID={0},盒号={1},源单={2},起始库位={3},目标={4},库位清空={5}行,任务置完成={6}行,单头置完成={7}行{8}",
+                        completeLog = string.Format("出库完成事务:任务ID={0},盒号={1},源单={2},起始库位={3},目标={4},库位清空={5}行,任务置完成={6}行,单头置完成={7}行{8}",
                                 id, container, sourceOrder, startTaxi, endTaxi, b, a, c,
-                                hasAbnormalHeader ? ",覆盖异常单(已备注)" : ""),
-                            "出库完成", ip);
+                                hasAbnormalHeader ? ",覆盖异常单(已备注)" : "");
 
 
                     }
@@ -3063,14 +3252,26 @@ DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE
                     // 幂等容错：重复上报时该盒针可能已是 OUTBOUND，标记抛异常不应导致整单回滚卡住，仅记录日志后继续完成
                     try
                     {
-                        NeedleService.MarkOutboundComplete(dbcontext.Db, container, sourceOrder, endTaxi, "WCS");
+                        // 传入已查到的头单 ID/ORDERID，避免 MarkOutboundComplete 再按 SOURCEORDER+CONTAINER 回查头单表
+                        NeedleService.MarkOutboundComplete(dbcontext.Db, container, sourceOrder, endTaxi, "WCS", firstHeaderId, firstHeaderOrderId);
                     }
                     catch (Exception needleEx)
                     {
                         LOGService.WriteOperateLogF("出库完成-针表标记异常(已忽略):" + needleEx.Message, "出库完成", ip);
+                        WriteWcsCompleteFailureLog("completeOutKu", "出库完成-针表标记异常(已忽略)", id, sourceOrder, container,
+                            warehouseCode, startTaxi, endTaxi, 2, "针表标记异常(已忽略):" + needleEx.Message,
+                            null, stageWatch, timingTrace, ip, needleEx.ToString());
                     }
-
+                    LapStage(stageWatch, timingTrace, "出库-单针翻转");
                     dbcontext.Db.Ado.CommitTran();
+                    LapStage(stageWatch, timingTrace, "出库-提交事务");
+
+                    // 日志移出业务事务：避免日志写入延长持锁时间；日志失败不影响已提交的业务结果
+                    try
+                    {
+                        LOGService.WriteOperateLogT(completeLog, "出库完成", ip);
+                    }
+                    catch { }
 
                     reslutJson = new ReslutJson()
                     {
@@ -3119,9 +3320,10 @@ DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE
         public ReslutJson transportTaskState(JObject json, string ip)
         {
             ReslutJson reslutJson = new ReslutJson();
+            string taskId = json["taskId"] == null ? string.Empty : json["taskId"].ToString();
             try
             {
-                string id = json["taskId"].ToString();
+                string id = taskId;
                 string sql = @"
  UPDATE WMS_CONVEYOR_TASK SET STATE=2 WHERE ID=@ID
 ";
@@ -3137,6 +3339,21 @@ DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE
                     };
                     LOGService.WriteOperateLogT(string.Format("任务号:{0},原因:{1}", id, reslutJson.msg), "输送线任务完成", ip);
                 }
+                else
+                {
+                    reslutJson = new ReslutJson()
+                    {
+                        success = false,
+                        msg = "输送线任务不存在或未更新",
+                    };
+                    WriteWcsCompleteFailureLog("transportTaskState", "输送线任务完成上报", taskId, string.Empty, string.Empty,
+                        string.Empty, string.Empty, string.Empty, -1, reslutJson.msg, json, null, null, ip);
+                    try
+                    {
+                        LOGService.WriteOperateLogF(string.Format("任务号:{0},原因:{1}", taskId, reslutJson.msg), "输送线任务完成", ip);
+                    }
+                    catch { }
+                }
             }
             catch (Exception ex)
             {
@@ -3145,6 +3362,13 @@ DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE
                     success = false,
                     msg = ex.Message,
                 };
+                WriteWcsCompleteFailureLog("transportTaskState", "输送线任务完成上报", taskId, string.Empty, string.Empty,
+                    string.Empty, string.Empty, string.Empty, -1, "异常:" + ex.Message, json, null, null, ip, ex.ToString());
+                try
+                {
+                    LOGService.WriteOperateLogF(string.Format("任务号:{0},原因:{1}", taskId, ex.ToString()), "输送线任务完成", ip);
+                }
+                catch { }
                 LOGService.WriteExceptionLog(ex);
             }
             return reslutJson;
@@ -3159,11 +3383,11 @@ DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE
         public ReslutJson agvTaskState(JObject json, string ip)
         {
             ReslutJson reslutJson = new ReslutJson();
+            string taskId = json["taskId"] == null ? string.Empty : json["taskId"].ToString();
+            int taskState = json["taskState"] == null ? -1 : json["taskState"].ObjToInt();
 
             try
             {
-                string taskId = json["taskId"].ToString();
-                int taskState = json["taskState"].ObjToInt();
                 string sql = "";
                 if (taskState == 100)
                 {
@@ -3189,10 +3413,33 @@ DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE
                     };
                     LOGService.WriteOperateLogT(string.Format("任务号:{0},原因:{1}", taskId, reslutJson.msg), "AGV任务完成", ip);
                 }
+                else
+                {
+                    reslutJson = new ReslutJson()
+                    {
+                        success = false,
+                        msg = "AGV任务不存在或未更新",
+                    };
+                    var extra = new JObject { ["taskState"] = taskState };
+                    WriteWcsCompleteFailureLog("agvTaskState", "AGV任务完成上报", taskId, string.Empty, string.Empty,
+                        string.Empty, string.Empty, string.Empty, -1, reslutJson.msg, json, null, null, ip, null, null, extra);
+                    try
+                    {
+                        LOGService.WriteOperateLogF(string.Format("任务号:{0},原因:{1}", taskId, reslutJson.msg), "AGV任务完成", ip);
+                    }
+                    catch { }
+                }
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-
+                var extra = new JObject { ["taskState"] = taskState };
+                WriteWcsCompleteFailureLog("agvTaskState", "AGV任务完成上报", taskId, string.Empty, string.Empty,
+                    string.Empty, string.Empty, string.Empty, -1, "异常:" + ex.Message, json, null, null, ip, ex.ToString(), null, extra);
+                try
+                {
+                    LOGService.WriteOperateLogF(string.Format("任务号:{0},原因:{1}", taskId, ex.ToString()), "AGV任务完成", ip);
+                }
+                catch { }
                 throw;
             }
             return reslutJson;
@@ -3622,10 +3869,71 @@ DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE
                         string type = Count.Rows[0]["TYPE"].ObjToString();
                         string endTaxi = Count.Rows[0]["ENDTAXI"].ObjToString();
                         string orderInfo = Count.Rows[0]["ORDERINFO"].ObjToString();
+
+                        // 下发时清理“同盒+同库位”的重复待执行出库任务：
+                        // 有 ENDTAXI=1002 的小钻任务，保留一条小钻；否则保留同盒同库位 CREATETIME 最早的一条。
+                        string keepId = id;
+                        if (!string.Equals(endTaxi, SmallDrillTarget, StringComparison.Ordinal))
+                        {
+                            var smallTask = dbcontext.Db.Ado.GetDataTable(@"
+SELECT ID,CONTAINER,PRIORITY,STARTTAXI,ENDTAXI,TYPE,ORDERINFO,SKUSEQ
+FROM wms_stocker_task
+WHERE TYPE=2 AND STATE=0 AND CONTAINER=@CONTAINER AND STARTTAXI=@STARTTAXI AND ENDTAXI='1002'
+ORDER BY PRIORITY DESC,CREATETIME ASC, ID ASC
+LIMIT 1",
+                                new List<SugarParameter>
+                                {
+                                    new SugarParameter("@CONTAINER", container),
+                                    new SugarParameter("@STARTTAXI", startTaxi)
+                                });
+                            if (smallTask != null && smallTask.Rows.Count > 0)
+                            {
+                                DataRow sr = smallTask.Rows[0];
+                                id = sr["ID"].ObjToString();
+                                container = sr["CONTAINER"].ObjToString();
+                                priority = sr["PRIORITY"].ObjToString();
+                                startTaxi = sr["STARTTAXI"].ObjToString();
+                                type = sr["TYPE"].ObjToString();
+                                endTaxi = SmallDrillTarget;
+                                orderInfo = sr["ORDERINFO"].ObjToString();
+                                keepId = id;
+                            }
+                        }
+                        else
+                        {
+                            var earliestSame = dbcontext.Db.Ado.GetDataTable(@"
+SELECT ID,CONTAINER,PRIORITY,STARTTAXI,ENDTAXI,TYPE,ORDERINFO,SKUSEQ
+FROM wms_stocker_task
+WHERE TYPE=2 AND STATE=0 AND CONTAINER=@CONTAINER AND STARTTAXI=@STARTTAXI
+ORDER BY CREATETIME ASC, ID ASC
+LIMIT 1",
+                                new List<SugarParameter>
+                                {
+                                    new SugarParameter("@CONTAINER", container),
+                                    new SugarParameter("@STARTTAXI", startTaxi)
+                                });
+                            if (earliestSame != null && earliestSame.Rows.Count > 0)
+                            {
+                                DataRow er = earliestSame.Rows[0];
+                                string earliestId = er["ID"].ObjToString();
+                                if (!string.Equals(earliestId, id, StringComparison.Ordinal))
+                                {
+                                    id = earliestId;
+                                    container = er["CONTAINER"].ObjToString();
+                                    priority = er["PRIORITY"].ObjToString();
+                                    startTaxi = er["STARTTAXI"].ObjToString();
+                                    type = er["TYPE"].ObjToString();
+                                    endTaxi = er["ENDTAXI"].ObjToString();
+                                    orderInfo = er["ORDERINFO"].ObjToString();
+                                    keepId = id;
+                                }
+                            }
+                        }
                         sql = @"
 				UPDATE wms_stocker_task SET STATE=1,STARTTIME=sysdate()  WHERE ID=@ID AND STATE=0
 				";
                         dbcontext.Db.Ado.BeginTran();
+                        OutboundCancellationStore.CleanDuplicatePendingTasksByBoxLocation(dbcontext.Db, container, startTaxi, keepId, "WCS");
                         int a = dbcontext.Db.Ado.ExecuteCommand(sql, new List<SugarParameter>() {
                                          new SugarParameter("@ID",id)
                                     });
@@ -3636,16 +3944,65 @@ DELETE FROM wms_bill_inventorybook  WHERE  BARCODE=@BARCODE
                             string specFromTask;
                             int setsFromTask;
                             int skuSeqFromTask;
+                            if (!string.Equals(endTaxi, SmallDrillTarget, StringComparison.Ordinal))
+                            {
+                                dbcontext.Db.Ado.RollbackTran();
+                                reslutJson = new ReslutJson
+                                {
+                                    success = false,
+                                    msg = "堆垛机任务目标口不是小钻出口（1002），不同步小钻出库单 QUESTFLAG，任务领取已撤销"
+                                };
+                                return reslutJson;
+                            }
+
                             if (TryParseSmallDrillOrderInfo(orderInfo, out orderIdFromTask, out specFromTask, out setsFromTask, out skuSeqFromTask))
                             {
+                                var smallHeaders = dbcontext.Db.Ado.GetDataTable(@"
+SELECT ID,SOURCEORDER,CONTAINER,SKUSEQ
+FROM wms_bill_putoutheader
+WHERE ORDERID=@ORDERID AND SKUSEQ=@SKUSEQ AND CONTAINER=@CONTAINER
+  AND TARGET='1002' AND IFNULL(REMARK,'') LIKE '%组盘出库%'
+  AND STATE=0 AND IFNULL(QUESTFLAG,0)=0
+FOR UPDATE",
+                                    new List<SugarParameter>
+                                    {
+                                        new SugarParameter("@ORDERID", orderIdFromTask),
+                                        new SugarParameter("@SKUSEQ", skuSeqFromTask),
+                                        new SugarParameter("@CONTAINER", container)
+                                    });
+
+                                bool unique = smallHeaders != null && smallHeaders.Rows.Count == 1;
+                                if (unique)
+                                {
+                                    DataRow headerRow = smallHeaders.Rows[0];
+                                    string headerSpec = headerRow["SOURCEORDER"] == DBNull.Value
+                                        ? string.Empty
+                                        : headerRow["SOURCEORDER"].ToString().Trim();
+                                    string rebuilt = BuildSmallDrillOrderInfo(orderIdFromTask, headerSpec, setsFromTask, skuSeqFromTask);
+                                    unique = string.Equals(headerSpec, specFromTask ?? string.Empty, StringComparison.Ordinal)
+                                        && string.Equals(rebuilt, orderInfo.Trim(), StringComparison.Ordinal);
+                                }
+
+                                if (!unique)
+                                {
+                                    dbcontext.Db.Ado.RollbackTran();
+                                    reslutJson = new ReslutJson
+                                    {
+                                        success = false,
+                                        msg = "小钻出库单重复、缺失或规格/盒号不一致，任务领取已撤销，请稍后重新获取"
+                                    };
+                                    return reslutJson;
+                                }
+
                                 int headerClaimed = dbcontext.Db.Ado.ExecuteCommand(@"
 UPDATE wms_bill_putoutheader
 SET QUESTFLAG=1, QUESTTIME=NOW(), LASTEDITOR='WCS', LASTEDITTIME=NOW()
-WHERE ORDERID=@ORDERID AND SKUSEQ=@SKUSEQ AND CONTAINER=@CONTAINER
+WHERE ID=@ID AND ORDERID=@ORDERID AND SKUSEQ=@SKUSEQ AND CONTAINER=@CONTAINER
   AND TARGET='1002' AND IFNULL(REMARK,'') LIKE '%组盘出库%'
   AND STATE=0 AND IFNULL(QUESTFLAG,0)=0",
                                     new List<SugarParameter>
                                     {
+                                        new SugarParameter("@ID", smallHeaders.Rows[0]["ID"].ToString()),
                                         new SugarParameter("@ORDERID", orderIdFromTask),
                                         new SugarParameter("@SKUSEQ", skuSeqFromTask),
                                         new SugarParameter("@CONTAINER", container)
@@ -3714,6 +4071,7 @@ WHERE ORDERID=@ORDERID AND SKUSEQ=@SKUSEQ AND CONTAINER=@CONTAINER
                     success = false,
                     msg = ex.Message
                 };
+                try { dbcontext.Db.Ado.RollbackTran(); } catch { }
                 LOGService.WriteOperateLogF(string.Format("原因:{0}", warehouse + "|" + reslutJson.msg), "获取堆垛机任务失败", ip);
             }
             return reslutJson;
@@ -8534,55 +8892,12 @@ WHERE t.TYPE = 2 AND t.ENDTAXI = '1002' AND t.STATE >= 2
 
         private static bool TryParseGrindSequence(string sourceOrder, out string specBeforeGrind, out int targetMc)
         {
-            specBeforeGrind = string.Empty;
-            targetMc = 0;
-            if (string.IsNullOrWhiteSpace(sourceOrder))
-            {
-                return false;
-            }
-
-            sourceOrder = sourceOrder.Trim();
-            Match match = Regex.Match(sourceOrder, @"\*M(\d+)$", RegexOptions.IgnoreCase);
-            if (match.Success)
-            {
-                targetMc = int.Parse(match.Groups[1].Value);
-                if (targetMc < 1)
-                {
-                    return false;
-                }
-
-                specBeforeGrind = sourceOrder.Substring(0, match.Index);
-                return true;
-            }
-
-            char lastChar = sourceOrder[sourceOrder.Length - 1];
-            if (!char.IsDigit(lastChar))
-            {
-                return false;
-            }
-
-            targetMc = lastChar - '0';
-            if (targetMc < 1 || targetMc > 9)
-            {
-                return false;
-            }
-
-            specBeforeGrind = sourceOrder.Substring(0, sourceOrder.Length - 1);
-            return true;
+            return OutboundCreationService.TryParseGrindSequence(sourceOrder, out specBeforeGrind, out targetMc);
         }
 
         private int CountAvailableOutboundLocations(string sourceOrder)
         {
-            const string sql = @"
-SELECT COUNT(*)
-FROM wms_base_location
-WHERE SOURCEORDER = @SOURCEORDER
-  AND ENABLED = 1
-  AND OUTENABLED = 1
-  AND CONTAINER != ''
-  AND ISAVIALABLE = 0";
-            object scalar = dbcontext.Db.Ado.GetScalar(sql, new SugarParameter("@SOURCEORDER", sourceOrder));
-            return scalar == null ? 0 : Convert.ToInt32(scalar);
+            return OutboundCreationService.CountAvailableOutboundLocations(dbcontext.Db, sourceOrder);
         }
 
         /// <summary>
@@ -8590,51 +8905,12 @@ WHERE SOURCEORDER = @SOURCEORDER
         /// </summary>
         private int CountAvailableOutboundByGrindFallback(string requestedSourceOrder)
         {
-            requestedSourceOrder = requestedSourceOrder?.Trim() ?? string.Empty;
-            if (TryParseGrindSequence(requestedSourceOrder, out _, out int targetMc))
-            {
-                const string sql = @"
-SELECT COUNT(*)
-FROM wms_base_location
-WHERE LEFT(SOURCEORDER, CHAR_LENGTH(@req) - 1) = LEFT(@req, CHAR_LENGTH(@req) - 1)
-  AND SOURCEORDER REGEXP '[0-9]$'
-  AND CAST(RIGHT(SOURCEORDER, 1) AS UNSIGNED) <= @targetMc
-  AND ENABLED = 1
-  AND OUTENABLED = 1
-  AND CONTAINER != ''
-  AND ISAVIALABLE = 0";
-                object scalar = dbcontext.Db.Ado.GetScalar(sql, new List<SugarParameter>
-                {
-                    new SugarParameter("@req", requestedSourceOrder),
-                    new SugarParameter("@targetMc", targetMc)
-                });
-                return scalar == null ? 0 : Convert.ToInt32(scalar);
-            }
-
-            return CountAvailableOutboundLocations(requestedSourceOrder);
+            return OutboundCreationService.CountAvailableOutboundByGrindFallback(dbcontext.Db, requestedSourceOrder);
         }
 
         private DataTable SelectAvailableOutboundLocations(string sourceOrder, int limit)
         {
-            if (limit <= 0)
-            {
-                return dbcontext.Db.Ado.GetDataTable(@"
-SELECT LOCATIONCODE, CONTAINER, SOURCEORDER, TUNNELNUM
-FROM wms_base_location
-WHERE 1 = 0");
-            }
-
-            string sql = $@"
-SELECT LOCATIONCODE, CONTAINER, SOURCEORDER, TUNNELNUM
-FROM wms_base_location
-WHERE SOURCEORDER = @SOURCEORDER
-  AND ENABLED = 1
-  AND OUTENABLED = 1
-  AND CONTAINER != ''
-  AND ISAVIALABLE = 0
-ORDER BY LASTEDITTIME ASC, LOCATIONCODE ASC
-LIMIT {limit}";
-            return dbcontext.Db.Ado.GetDataTable(sql, new SugarParameter("@SOURCEORDER", sourceOrder));
+            return OutboundCreationService.SelectAvailableOutboundLocations(dbcontext.Db, sourceOrder, limit);
         }
 
         /// <summary>
@@ -8642,34 +8918,7 @@ LIMIT {limit}";
         /// </summary>
         private DataTable SelectAvailableOutboundByGrindFallback(string requestedSourceOrder, int quantity)
         {
-            requestedSourceOrder = requestedSourceOrder?.Trim() ?? string.Empty;
-            if (quantity <= 0)
-            {
-                return SelectAvailableOutboundLocations(string.Empty, 0);
-            }
-
-            if (TryParseGrindSequence(requestedSourceOrder, out _, out int targetMc))
-            {
-                string sql = $@"
-SELECT LOCATIONCODE, CONTAINER, SOURCEORDER, TUNNELNUM
-FROM wms_base_location
-WHERE LEFT(SOURCEORDER, CHAR_LENGTH(@req) - 1) = LEFT(@req, CHAR_LENGTH(@req) - 1)
-  AND SOURCEORDER REGEXP '[0-9]$'
-  AND CAST(RIGHT(SOURCEORDER, 1) AS UNSIGNED) <= @targetMc
-  AND ENABLED = 1
-  AND OUTENABLED = 1
-  AND CONTAINER != ''
-  AND ISAVIALABLE = 0
-ORDER BY CAST(RIGHT(SOURCEORDER, 1) AS UNSIGNED) DESC, LASTEDITTIME ASC, LOCATIONCODE ASC
-LIMIT {quantity}";
-                return dbcontext.Db.Ado.GetDataTable(sql, new List<SugarParameter>
-                {
-                    new SugarParameter("@req", requestedSourceOrder),
-                    new SugarParameter("@targetMc", targetMc)
-                });
-            }
-
-            return SelectAvailableOutboundLocations(requestedSourceOrder, quantity);
+            return OutboundCreationService.SelectAvailableOutboundByGrindFallback(dbcontext.Db, requestedSourceOrder, quantity);
         }
 
         /// <summary>
@@ -8684,65 +8933,7 @@ LIMIT {quantity}";
         /// </summary>
         private static List<DataRow> SelectBoxesByNeedleBestFit(DataTable candidates, Dictionary<string, int> needleMap, int needleNeed)
         {
-            List<DataRow> result = new List<DataRow>();
-            if (candidates == null || candidates.Rows.Count == 0 || needleNeed <= 0)
-            {
-                return result;
-            }
-
-            int n = candidates.Rows.Count;
-            int[] needles = new int[n];
-            int[] grinds = new int[n];
-            bool[] used = new bool[n];
-            for (int i = 0; i < n; i++)
-            {
-                DataRow r = candidates.Rows[i];
-                string ctn = r["CONTAINER"].ToString();
-                int cnt;
-                if (needleMap == null || !needleMap.TryGetValue(ctn, out cnt) || cnt <= 0)
-                {
-                    cnt = NeedleService.TEMP_NEEDLE_COUNT;
-                }
-                needles[i] = cnt;
-
-                string so = r["SOURCEORDER"].ToString().Trim();
-                grinds[i] = (so.Length > 0 && char.IsDigit(so[so.Length - 1])) ? so[so.Length - 1] - '0' : 0;
-            }
-
-            int need = needleNeed;
-            while (need > 0)
-            {
-                // 当前仍有未选盒的最高磨次档
-                int g = -1;
-                for (int i = 0; i < n; i++)
-                {
-                    if (!used[i] && grinds[i] > g) g = grinds[i];
-                }
-                if (g < 0) break; // 候选耗尽
-
-                int pick = -1;
-                // 优先：档内针数 ≥ 剩余需求且针数最小的盒（同值取靠前者=FIFO）
-                for (int i = 0; i < n; i++)
-                {
-                    if (used[i] || grinds[i] != g || needles[i] < need) continue;
-                    if (pick < 0 || needles[i] < needles[pick]) pick = i;
-                }
-                // 次选：档内针数最大的盒继续凑（同值取靠前者=FIFO）
-                if (pick < 0)
-                {
-                    for (int i = 0; i < n; i++)
-                    {
-                        if (used[i] || grinds[i] != g) continue;
-                        if (pick < 0 || needles[i] > needles[pick]) pick = i;
-                    }
-                }
-                if (pick < 0) break;
-
-                used[pick] = true;
-                result.Add(candidates.Rows[pick]);
-                need -= needles[pick];
-            }
-            return result;
+            return OutboundCreationService.SelectBoxesByNeedleBestFit(candidates, needleMap, needleNeed);
         }
 
         private static bool IsValidSmallDrillSets(int sets)
@@ -8942,66 +9133,35 @@ LIMIT {quantity}";
                         string location = list.Rows[i]["LOCATIONCODE"].ToString();
                         string container = list.Rows[i]["CONTAINER"].ToString();
 
-                        //锁定库存
-                        string updateSql = @"UPDATE wms_base_location SET OUTENABLED=0 WHERE LOCATIONCODE=@LOCATION";
-                        dbcontext.Db.Ado.ExecuteCommand(updateSql, new SugarParameter("@LOCATION", location));
-
-                        string headerId = Guid.NewGuid().ToString("D");
-                        //出库单头
-                        string headerSql = @"INSERT INTO wms_bill_putoutheader (ID,ZONECODE,SOURCEORDER,CONTAINER,CONTAINERTYPE,QUESTFLAG,
-                STATE,TARGET,LOCATIONCODE,ENABLED,REMARK,CREATOR,CREATETIME,SKUSEQ,ORDERID)
-                VALUES( @ID,'101',@SOURCEORDER,@CONTAINER,'0',0,0,'1002',@LOCATION,1,'组盘出库','WMS',SYSDATE(),@SKUSEQ,@ORDERID)";
-
-                        dbcontext.Db.Ado.ExecuteCommand(headerSql, new List<SugarParameter>(){
-                                    new SugarParameter("@ID",headerId),
-                                    new SugarParameter("@SOURCEORDER",actualSourceOrder),
-                                    new SugarParameter("@CONTAINER",container),
-                                    new SugarParameter("@LOCATION",location),
-                                    new SugarParameter("@SKUSEQ",skuSeq),
-                                    new SugarParameter("@ORDERID",orderId)
-                            });
-
-                        //出库明细
-                        string bodySql = @"INSERT INTO wms_bill_putoutbody (ID,SOURCEORDER,HEADERID,ITEMCODE,LOT,TASK_NO_SN,CREATOR,CREATETIME)
-                                           VALUES(@ID,@SOURCEORDER,@HEADERID,@ITEMCODE,'','','WMS',SYSDATE())";
-
-                        dbcontext.Db.Ado.ExecuteCommand(bodySql, new List<SugarParameter>(){
-                                    new SugarParameter("@ID",Guid.NewGuid().ToString("D")),
-                                    new SugarParameter("@SOURCEORDER",actualSourceOrder),
-                                    new SugarParameter("@HEADERID",headerId),
-                                    new SugarParameter("@ITEMCODE",actualSourceOrder)
-                            });
-
-
-                        //堆垛机任务
-                        string taskId =
-                        Guid.NewGuid().ToString("D");
-                        string taskSql = @"INSERT INTO wms_stocker_task (ID,CODE,ENDTAXI,CONTAINER,STARTTAXI,TYPE,STARTTIME,ZONECODE,
-                SOURCEORDER,PRIORITY,STATE,CREATETIME,CREATOR,LASTEDITOR,LASTEDITTIME,SKUSEQ,TASKMODE,ORDERINFO,WORKNAME)
-                VALUES(@ID,@CODE,'1002',@CONTAINER,@START,2,SYSDATE(),'101',@SOURCEORDER,@PRIORITY,0,SYSDATE(),'WMS','WMS',SYSDATE(),
-                @SEQ,@MODE,@ORDERINFO,@WORKNAME)";
-                        string mode = (skuSeq == 1 && !hasOtherRunning) ? "NORMAL" : "PRE_FETCH";
-                        dbcontext.Db.Ado.ExecuteCommand(taskSql, new List<SugarParameter>(){
-                                new SugarParameter("@ID",taskId),
-                                new SugarParameter("@CODE",taskId),
-                                new SugarParameter("@CONTAINER",container),
-                                new SugarParameter("@START",location),
-                                new SugarParameter("@SOURCEORDER",actualSourceOrder),
-                                new SugarParameter("@PRIORITY",2),
-                                new SugarParameter("@SEQ",skuSeq),
-                                new SugarParameter("@MODE",mode),
-                                new SugarParameter("@ORDERINFO",BuildSmallDrillOrderInfo(orderId, sku, sets, skuSeq)),
-                                new SugarParameter("@WORKNAME",workname)
-                            });
+                        // 统一原子占盒 + 建单 + 预占针（事务由本方法控制）
+                        OutboundCreationService.ClaimAndCreate(new OutboundCreateCommand
+                        {
+                            Db = dbcontext.Db,
+                            ZoneCode = "101",
+                            SourceOrder = actualSourceOrder,
+                            LocationCode = location,
+                            Container = container,
+                            Target = "1002",
+                            Remark = "组盘出库",
+                            HeaderCreator = "WMS",
+                            Priority = 2,
+                            SkuSeq = skuSeq,
+                            OrderId = orderId,
+                            TaskMode = (skuSeq == 1 && !hasOtherRunning) ? "NORMAL" : "PRE_FETCH",
+                            OrderInfo = BuildSmallDrillOrderInfo(orderId, sku, sets, skuSeq),
+                            WorkName = workname,
+                            TaskCreator = "WMS",
+                            ReserveNeedles = true,
+                            ReserveOrderId = orderId,
+                            ReserveMachineNo = machineno,
+                            ReserveFlowName = "备刀机"
+                        });
 
                         qRCodeLists.Add(new QRCodeList
                         {
                             QRCode = container,
                             Content = actualSourceOrder
                         });
-
-                        // ===== 单针改造：出库建单预占本盒针 AVAILABLE→RESERVED（预占单号=备刀工单orderId，出库口=1002；盒已被他单预占则抛异常整单回滚；历史盒无针数据自动跳过） =====
-                        NeedleService.ReserveContainer(dbcontext.Db, container, orderId, machineno, "1002", "备刀机");
                     }
                     skuSeq++;
                 }
@@ -9153,74 +9313,29 @@ WHERE TYPE=2 AND ENDTAXI='1002' AND SKUSEQ=1 AND STATE=0
                                         actualSourceOrder = key;
                                     }
 
-                                    //更新库位待出库
-                                    sql = @"
-											UPDATE wms_base_location  SET OUTENABLED=0 WHERE ZONECODE=@ZONECODE  AND LOCATIONCODE=@LOCATIONCODE 
-											";
-                                    dbcontext.Db.Ado.ExecuteCommand(sql, new List<SugarParameter>() {
-                                       new SugarParameter("@ZONECODE",101),
-                                       new SugarParameter("@LOCATIONCODE",locationCode)
-
+                                    // 统一原子占盒 + 建单 + 预占针（事务由本方法控制）
+                                    OutboundCreationService.ClaimAndCreate(new OutboundCreateCommand
+                                    {
+                                        Db = dbcontext.Db,
+                                        ZoneCode = "101",
+                                        SourceOrder = actualSourceOrder,
+                                        LocationCode = locationCode,
+                                        Container = container,
+                                        Target = "1001",
+                                        Remark = "出库",
+                                        HeaderCreator = "SAP",
+                                        Priority = 1,
+                                        SkuSeq = 0,
+                                        OrderId = null,
+                                        TaskMode = "NORMAL",
+                                        OrderInfo = null,
+                                        WorkName = null,
+                                        TaskCreator = "WMS",
+                                        ReserveNeedles = true,
+                                        ReserveOrderId = null,
+                                        ReserveMachineNo = machineno,
+                                        ReserveFlowName = "SAP"
                                     });
-
-
-                                    string id = Guid.NewGuid().ToString("D");
-                                    sql = @"
-											INSERT INTO wms_bill_putoutheader (ID,ZONECODE,SOURCEORDER ,CONTAINER,CONTAINERTYPE,
-                                    QUESTFLAG,STATE,TARGET,LOCATIONCODE,ENABLED,REMARK,CREATOR,CREATETIME)
-                                    VALUES(@ID,@ZONECODE,@SOURCEORDER,@CONTAINER,@CONTAINERTYPE,0,0,@TARGET,@LOCATIONCODE,1,'出库','SAP',sysdate())";
-                                    dbcontext.Db.Ado.ExecuteCommand(sql, new List<SugarParameter>()
-                                {
-
-                                    new SugarParameter("@ID",id),
-                                    new SugarParameter("@ZONECODE",101),
-                                    new SugarParameter("@SOURCEORDER",actualSourceOrder),
-                                    new SugarParameter("@CONTAINER",container),
-                                    new SugarParameter("@CONTAINERTYPE","0"),
-                                    new SugarParameter("@TARGET",1001),
-                                    new SugarParameter("@LOCATIONCODE",locationCode)
-
-                                });
-                                    string lid = Guid.NewGuid().ToString("D");
-                                    string listsql = @"
-								INSERT INTO wms_bill_putoutbody (ID,SOURCEORDER,HEADERID,ITEMCODE, LOT,TASK_NO_SN,CREATOR,CREATETIME)
-													   VALUES
-													   (@ID,@SOURCEORDER,@HEADERID, @ITEMCODE,@LOT,@TASK_NO_SN,'SAP',sysdate()) 
-								";
-                                    dbcontext.Db.Ado.ExecuteCommand(listsql, new List<SugarParameter>()
-                                                    {
-
-                                                        new SugarParameter("@ID",lid),
-                                                        new SugarParameter("@SOURCEORDER",actualSourceOrder ),
-                                                        new SugarParameter("@HEADERID",id),
-                                                        new SugarParameter("@ITEMCODE",actualSourceOrder),
-                                                        new SugarParameter("@LOT",""),
-														//new SugarParameter("@WEIGHT",WEIGHT),
-														new SugarParameter("@TASK_NO_SN","")
-
-                                                    });
-
-                                    string taskid = Guid.NewGuid().ToString("D");
-                                    string tasksql = @"
-													INSERT INTO wms_stocker_task (ID,CODE,ENDTAXI,CONTAINER,STARTTAXI,TYPE,STARTTIME,ZONECODE,SOURCEORDER,PRIORITY,STATE,CREATETIME,CREATOR,LASTEDITOR,LASTEDITTIME,SKUSEQ,TASKMODE)
-													 VALUES (@ID,@CODE, @ENDTAXI,@CONTAINER,@STARTTAXI,2,sysdate(),@ZONECODE,@SOURCEORDER,1,0,sysdate(),'WMS','WMS',sysdate(),@SKUSEQ,@TASKMODE)";
-                                    dbcontext.Db.Ado.ExecuteCommand(tasksql, new List<SugarParameter>()
-                                                                        {
-
-                                                                            new SugarParameter("@ID",taskid),
-                                                                            new SugarParameter("@CODE",taskid),
-                                                                            new SugarParameter("@ENDTAXI","1001"),
-                                                                            new SugarParameter("@CONTAINER",container),
-                                                                            new SugarParameter("@STARTTAXI",locationCode),
-                                                                            new SugarParameter("@ZONECODE","101"),
-                                                                            new SugarParameter("@SOURCEORDER",actualSourceOrder),
-                                                                            new SugarParameter("@SKUSEQ",0),
-                                                                            new SugarParameter("@TASKMODE","NORMAL")
-
-                                                                        });
-
-                                    // ===== 单针改造：出库建单预占本盒针 AVAILABLE→RESERVED（预占单号=出库单头ID，出库口=1001；MachineNo 写入 OUTMACHINENO；盒已被他单预占则抛异常整单回滚） =====
-                                    NeedleService.ReserveContainer(dbcontext.Db, container, id, machineno, "1001", "SAP");
                                 }
 
                             }
@@ -10265,6 +10380,16 @@ VALUES
                 });
                 trace["result"] = new JObject { ["success"] = false, ["msg"] = "orderInfo格式不正确" };
                 LOGService.WriteWcsRequestLog(context, json, trace.ToString(Newtonsoft.Json.Formatting.None), "小钻装盘完成上报WMS-诊断");
+                OperationLogWriter.WriteWcsComplete(
+                    "装盘完成上报-解析失败",
+                    false,
+                    json.ToString(Newtonsoft.Json.Formatting.None),
+                    trace.ToString(Newtonsoft.Json.Formatting.None),
+                    "orderInfo格式不正确：" + orderInfo,
+                    "ReportPackingComplete",
+                    "WCS",
+                    string.Empty,
+                    0);
                 return new ReslutJson()
                 {
                     success = false,
@@ -10495,6 +10620,16 @@ VALUES
                     success = false,
                     msg = "上报失败：" + ex.Message
                 };
+                OperationLogWriter.WriteWcsComplete(
+                    "装盘完成上报-异常",
+                    false,
+                    json.ToString(Newtonsoft.Json.Formatting.None),
+                    trace.ToString(Newtonsoft.Json.Formatting.None),
+                    "上报失败：" + ex.Message + "；" + ex,
+                    "ReportPackingComplete",
+                    "WCS",
+                    string.Empty,
+                    0);
                 LOGService.WriteWcsRequestLog(context, json, result.msg, "小钻装盘完成上报WMS");
                 return result;
             }

@@ -566,23 +566,30 @@ UPDATE wms_needle_inventory SET STATUS='BIND_CANCELLED', LASTEDITOR=@cr, LASTEDI
         /// 再整盒 RESERVED（及未经预占旁路的 AVAILABLE）→ OUTBOUND，记录出库单与去向口。
         /// 核验失败抛异常，由调用方事务整体回滚。
         /// </summary>
-        public static int MarkOutboundComplete(SqlSugarClient db, string container, string outboundOrder, string outtarget, string creator)
+        public static int MarkOutboundComplete(SqlSugarClient db, string container, string outboundOrder, string outtarget, string creator,
+            string headerId = null, string headerOrderId = null)
         {
             // ===== 预占一致性核验：RESERVED 针的预占单号必须属于本出库单（单据ID / 其 ORDERID / outboundOrder） =====
             List<string> allowed = new List<string>();
             if (!string.IsNullOrEmpty(outboundOrder)) allowed.Add(outboundOrder);
-            DataTable hdr = db.Ado.GetDataTable(
-                "SELECT ID, ORDERID FROM wms_bill_putoutheader WHERE SOURCEORDER=@so AND CONTAINER=@ctn ORDER BY CREATETIME DESC LIMIT 1",
-                new List<SugarParameter>() {
-                    new SugarParameter("@so", outboundOrder),
-                    new SugarParameter("@ctn", container)
-                });
-            if (hdr != null && hdr.Rows.Count > 0)
+            // 调用方（completeOutKu）已按索引查出当前出库头单 ID/ORDERID 时直接复用，避免再回查头单表；
+            // 未传入时保留原查询，兼容其它调用方
+            if (string.IsNullOrEmpty(headerId))
             {
-                allowed.Add(hdr.Rows[0]["ID"].ToString());
-                string oid = hdr.Rows[0]["ORDERID"] == DBNull.Value ? string.Empty : hdr.Rows[0]["ORDERID"].ToString();
-                if (!string.IsNullOrEmpty(oid)) allowed.Add(oid);
+                DataTable hdr = db.Ado.GetDataTable(
+                    "SELECT ID, ORDERID FROM wms_bill_putoutheader WHERE SOURCEORDER=@so AND CONTAINER=@ctn ORDER BY CREATETIME DESC LIMIT 1",
+                    new List<SugarParameter>() {
+                        new SugarParameter("@so", outboundOrder),
+                        new SugarParameter("@ctn", container)
+                    });
+                if (hdr != null && hdr.Rows.Count > 0)
+                {
+                    headerId = hdr.Rows[0]["ID"].ToString();
+                    headerOrderId = hdr.Rows[0]["ORDERID"] == DBNull.Value ? string.Empty : hdr.Rows[0]["ORDERID"].ToString();
+                }
             }
+            if (!string.IsNullOrEmpty(headerId)) allowed.Add(headerId);
+            if (!string.IsNullOrEmpty(headerOrderId)) allowed.Add(headerOrderId);
             DataTable reservedOrders = db.Ado.GetDataTable(
                 "SELECT DISTINCT RESERVEORDER FROM wms_needle_inventory WHERE CONTAINER=@ctn AND STATUS='RESERVED' AND ENABLED=1",
                 new List<SugarParameter>() { new SugarParameter("@ctn", container) });

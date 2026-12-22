@@ -251,6 +251,7 @@
     <Compile Include="BILL\WCS\SmallDrillWorkOrderService.cs" />
     <Compile Include="BILL\WCS\SmallDrillWorkOrderStateService.cs" />
     <Compile Include="BILL\WCS\NeedleService.cs" />
+    <Compile Include="BILL\WCS\OutboundCreationService.cs" />
     <Compile Include="BILL\WCS\WCSService.cs" />
     <Compile Include="BILL\WMS\WMSService.cs" />
     <Compile Include="Connected Services\ServiceReference1\Reference.cs">
