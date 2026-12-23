@@ -13,10 +13,12 @@ namespace TRXWMS.BILL.WCS
     ///  1. 所有方法必须在调用方已开启的 SqlSugar 事务内执行（共用 SugarContext 单例客户端），本服务不自开事务，
     ///     保证与出入库单据写入同提交/同回滚。
     ///  2. 兼容历史盒：改造上线前已入库、没有针清单数据的盒，各流转方法命中 0 行即静默跳过。
-    ///  3. 状态机：INBOUND_PENDING→AVAILABLE→RESERVED→OUTBOUND；
-    ///     INBOUND_PENDING→BIND_CANCELLED（换绑/入库取消）；RESERVED→AVAILABLE（出库取消释放）。
-    ///  4. 批量状态流转采用 FROM 镜像 + INSERT..SELECT；绑定使用已锁定旧行的镜像批量写履历，
-    ///     旧针务必先写履历再更新当前表；新针先建库存行再写履历。
+    ///  3. 简化后主链路：
+    ///     - 入库建单：仅写 wms_needle_inventory（INBOUND_PENDING），不写履历；换绑移出直接 DELETE 旧待入库行；
+    ///     - 入库完成：先写 INBOUND 履历，再将库存行改为 AVAILABLE；
+    ///     - 取消入库：直接 DELETE 本盒 INBOUND_PENDING 行，不写履历；
+    ///     - 出库建单/取消：不操作针表（由库位 OUTENABLED 锁控制盒占用）；
+    ///     - 出库完成：先写 OUTBOUND 履历（SOURCEORDER 记出库单头 ID），再 DELETE 本盒在库针（兼容老在途 RESERVED）。
     /// </summary>
     public static class NeedleService
     {
@@ -171,17 +173,18 @@ namespace TRXWMS.BILL.WCS
         #region 入库绑定（扫码建入库单）
 
         /// <summary>
-        /// 绑定/换绑一个盒的针清单：同针号复用原行重置（支持针循环使用），新针号插入；
-        /// 本盒中原为 INBOUND_PENDING 但不在新清单内的针 → BIND_CANCELLED（换绑移出）。
+        /// 绑定/换绑一个盒的针清单：同针号复用原行重置（支持针循环使用），新针号插入，不写履历；
+        /// 覆盖旧入库单（clearStalePending=true）时，本盒中原为 INBOUND_PENDING 但不在新清单内的针直接 DELETE。
         /// A01 校验：针号非空且≤100字符、忽略大小写不重复；槽位 1~50 且同盒不重复——
         /// 不合法抛异常，由调用方整体回滚（多盒归属校验在 FilterByContainerStrict）。
         /// A02 状态闸门：针号已存在时先核验原状态/所在盒——RESERVED（他单预占）、QUARANTINED、ENABLED=0 一律拒绝；
-        /// 跨盒仅允许 OUTBOUND（返库）/BIND_CANCELLED/ADJUSTED_OUT 等已结束绑定的针复用；
+        /// 跨盒仅允许 OUTBOUND（返库）/BIND_CANCELLED/ADJUSTED_OUT 等历史终态针复用；
         /// 其余状态即使原盒没有库存台账，也提示原盒号并拒绝重复绑定。同盒沿用既有状态校验。
-        /// 拒绝均抛异常整笔回滚，不动原行不清预占；每盒批量查询并锁定旧针，全部校验通过后批量写入，共 4~6 次数据库调用。
+        /// 拒绝均抛异常整笔回滚，不动原行；每盒批量查询并锁定旧针，全部校验通过后批量写入，共 2~4 次数据库调用。
         /// </summary>
         public static int BindNeedles(SqlSugarClient db, string container, string itemcode, string inboundHeaderId,
-                                      string inboundSource, JArray needles, string creator)
+                                      string inboundSource, JArray needles, string creator,
+                                      bool clearStalePending = true)
         {
             if (needles == null || needles.Count == 0) return 0;
             if (string.IsNullOrEmpty(container)) throw new Exception("单针绑定失败：盒号不能为空!");
@@ -281,34 +284,18 @@ SELECT b.BINDINDEX, i.ID, i.STATUS, i.ITEMCODE, i.CONTAINER, i.POSITIONCODE, i.E
                 }
             }
 
-            // 所有状态闸门通过后再批量写入。旧针履历使用已锁定行的变更前镜像，并先于更新写入。
+            // 所有状态闸门通过后再批量写入明细表（新建入库单不写履历表）。
             InsertBindNeedles(db, inserts, container, itemcode, inboundHeaderId, inboundSource, creator);
-            WriteBindTransactions(db, batch, container, itemcode, inboundSource, creator);
             UpdateBindNeedles(db, updates, container, itemcode, inboundHeaderId, inboundSource, creator);
 
-            // 换绑清理：本盒旧 PENDING 且不在新清单内的针 → BIND_CANCELLED
-            if (batch.Count > 0)
+            // 换绑清理：仅覆盖旧入库单时，直接删除本盒旧 INBOUND_PENDING 且不在新清单内的针（不写履历）
+            if (clearStalePending && batch.Count > 0)
             {
                 string notIn = string.Join(",", keptNames.ToArray());
-                int cancelled = db.Ado.ExecuteCommand(@"
-INSERT INTO wms_needle_transaction
-      (ID, NEEDLEID, NEEDLENO, BIZTYPE, SOURCEORDER, FROMSTATUS, TOSTATUS,
-       FROMITEMCODE, TOITEMCODE, FROMCONTAINER, TOCONTAINER, FROMPOSITION, TOPOSITION,
-       INBOUNDSOURCE, OUTMACHINENO, OUTTARGET, REMARK, CREATOR, CREATETIME)
-SELECT UUID(), ID, NEEDLENO, 'BIND_CANCEL', @ctn, STATUS, 'BIND_CANCELLED',
-       ITEMCODE, ITEMCODE, CONTAINER, CONTAINER, POSITIONCODE, POSITIONCODE,
-       INBOUNDSOURCE, OUTMACHINENO, OUTTARGET, '换绑移出', @cr, sysdate()
-  FROM wms_needle_inventory
+                db.Ado.ExecuteCommand(@"
+DELETE FROM wms_needle_inventory
  WHERE CONTAINER=@ctn AND STATUS='INBOUND_PENDING' AND NEEDLENO NOT IN (" + notIn + ")",
-                    BuildParams(container, creator, kept));
-                if (cancelled > 0)
-                {
-                    db.Ado.ExecuteCommand(@"
-UPDATE wms_needle_inventory
-   SET STATUS='BIND_CANCELLED', LASTEDITOR=@cr, LASTEDITTIME=sysdate()
- WHERE CONTAINER=@ctn AND STATUS='INBOUND_PENDING' AND NEEDLENO NOT IN (" + notIn + ")",
-                        BuildParams(container, creator, kept));
-                }
+                    BuildDeleteParams(container, kept));
             }
             return batch.Count;
         }
@@ -377,11 +364,10 @@ UPDATE wms_needle_inventory i
             if (updated != needles.Count) throw new Exception("单针批量绑定更新失败（更新数量与清单不一致）!");
         }
 
-        private static List<SugarParameter> BuildParams(string container, string creator, List<SugarParameter> kept)
+        private static List<SugarParameter> BuildDeleteParams(string container, List<SugarParameter> kept)
         {
             List<SugarParameter> ps = new List<SugarParameter>() {
-                new SugarParameter("@ctn", container),
-                new SugarParameter("@cr", creator)
+                new SugarParameter("@ctn", container)
             };
             ps.AddRange(kept);
             return ps;
@@ -544,68 +530,30 @@ UPDATE wms_needle_inventory
             return NeedleReservationStore.UnreserveContainer(db, container, sourceOrder, creator, matchReserveOrder);
         }
 
-        /// <summary>入库绑定取消（入库任务被清除）：本盒 INBOUND_PENDING → BIND_CANCELLED。</summary>
+        /// <summary>入库绑定取消（入库任务被清除）：直接删除本盒 INBOUND_PENDING 针，不写履历。</summary>
         public static int MarkBindCancelled(SqlSugarClient db, string container, string creator)
         {
-            int n = BulkTxn(db, container, "BIND_CANCEL", container, ST_PENDING, ST_BIND_CANCELLED, null, creator);
-            if (n > 0)
-            {
-                db.Ado.ExecuteCommand(@"
-UPDATE wms_needle_inventory SET STATUS='BIND_CANCELLED', LASTEDITOR=@cr, LASTEDITTIME=sysdate()
+            if (string.IsNullOrWhiteSpace(container)) return 0;
+            return db.Ado.ExecuteCommand(@"
+DELETE FROM wms_needle_inventory
  WHERE CONTAINER=@ctn AND STATUS='INBOUND_PENDING'",
-                    new List<SugarParameter>() {
-                        new SugarParameter("@ctn", container),
-                        new SugarParameter("@cr", creator)
-                    });
-            }
-            return n;
+                new List<SugarParameter>() {
+                    new SugarParameter("@ctn", container)
+                });
         }
 
         /// <summary>
-        /// 出库完成：先核验本盒 RESERVED 针的预占单据与本出库单一致（防串单/错盒），
-        /// 再整盒 RESERVED（及未经预占旁路的 AVAILABLE）→ OUTBOUND，记录出库单与去向口。
-        /// 核验失败抛异常，由调用方事务整体回滚。
+        /// 出库完成：先为本盒在库针（AVAILABLE 及兼容老在途 RESERVED）写入 OUTBOUND 履历（SOURCEORDER 优先记出库单头 ID），
+        /// 再从 wms_needle_inventory 删除本盒对应行；历史盒或重复上报命中 0 行静默跳过。
+        /// 履历与删除行数不一致时抛异常，由调用方事务整体回滚。
         /// </summary>
         public static int MarkOutboundComplete(SqlSugarClient db, string container, string outboundOrder, string outtarget, string creator,
             string headerId = null, string headerOrderId = null)
         {
-            // ===== 预占一致性核验：RESERVED 针的预占单号必须属于本出库单（单据ID / 其 ORDERID / outboundOrder） =====
-            List<string> allowed = new List<string>();
-            if (!string.IsNullOrEmpty(outboundOrder)) allowed.Add(outboundOrder);
-            // 调用方（completeOutKu）已按索引查出当前出库头单 ID/ORDERID 时直接复用，避免再回查头单表；
-            // 未传入时保留原查询，兼容其它调用方
-            if (string.IsNullOrEmpty(headerId))
-            {
-                DataTable hdr = db.Ado.GetDataTable(
-                    "SELECT ID, ORDERID FROM wms_bill_putoutheader WHERE SOURCEORDER=@so AND CONTAINER=@ctn ORDER BY CREATETIME DESC LIMIT 1",
-                    new List<SugarParameter>() {
-                        new SugarParameter("@so", outboundOrder),
-                        new SugarParameter("@ctn", container)
-                    });
-                if (hdr != null && hdr.Rows.Count > 0)
-                {
-                    headerId = hdr.Rows[0]["ID"].ToString();
-                    headerOrderId = hdr.Rows[0]["ORDERID"] == DBNull.Value ? string.Empty : hdr.Rows[0]["ORDERID"].ToString();
-                }
-            }
-            if (!string.IsNullOrEmpty(headerId)) allowed.Add(headerId);
-            if (!string.IsNullOrEmpty(headerOrderId)) allowed.Add(headerOrderId);
-            DataTable reservedOrders = db.Ado.GetDataTable(
-                "SELECT DISTINCT RESERVEORDER FROM wms_needle_inventory WHERE CONTAINER=@ctn AND STATUS='RESERVED' AND ENABLED=1",
-                new List<SugarParameter>() { new SugarParameter("@ctn", container) });
-            if (reservedOrders != null)
-            {
-                foreach (DataRow r in reservedOrders.Rows)
-                {
-                    string ro = r["RESERVEORDER"] == DBNull.Value ? string.Empty : r["RESERVEORDER"].ToString();
-                    if (!string.IsNullOrEmpty(ro) && !allowed.Contains(ro))
-                    {
-                        throw new Exception("出库完成核验失败：盒" + container + "预占单据(" + ro + ")与本出库单不一致，疑似串单/错盒，已阻止出库!");
-                    }
-                }
-            }
+            if (string.IsNullOrWhiteSpace(container)) return 0;
+            string txnSourceOrder = !string.IsNullOrWhiteSpace(headerId) ? headerId.Trim() : outboundOrder;
 
-            // AVAILABLE 一并翻转：兼容未经预占的旁路出库（如 SAP settaskoutbound 链路）；历史盒命中 0 行静默跳过
+            // 先写 OUTBOUND 履历，再删明细表；兼容上线切换期已在途的 RESERVED 盒与历史盒（命中 0 行静默跳过）
             int n = db.Ado.ExecuteCommand(@"
 INSERT INTO wms_needle_transaction
       (ID, NEEDLEID, NEEDLENO, BIZTYPE, SOURCEORDER, FROMSTATUS, TOSTATUS,
@@ -615,25 +563,25 @@ SELECT UUID(), ID, NEEDLENO, 'OUTBOUND', @so, STATUS, 'OUTBOUND',
        ITEMCODE, ITEMCODE, CONTAINER, CONTAINER, POSITIONCODE, POSITIONCODE,
        INBOUNDSOURCE, OUTMACHINENO, @ot, '', @cr, sysdate()
   FROM wms_needle_inventory
- WHERE CONTAINER=@ctn AND STATUS IN ('RESERVED','AVAILABLE')",
+ WHERE CONTAINER=@ctn AND STATUS IN ('AVAILABLE','RESERVED')",
                 new List<SugarParameter>() {
-                    new SugarParameter("@so", outboundOrder),
-                    new SugarParameter("@ot", outtarget),
+                    new SugarParameter("@so", DbNullIfNull(txnSourceOrder)),
+                    new SugarParameter("@ot", DbNullIfNull(outtarget)),
                     new SugarParameter("@ctn", container),
-                    new SugarParameter("@cr", creator)
+                    new SugarParameter("@cr", DbNullIfNull(creator))
                 });
             if (n > 0)
             {
-                db.Ado.ExecuteCommand(@"
-UPDATE wms_needle_inventory
-   SET STATUS='OUTBOUND', OUTBOUNDORDER=@so, OUTTARGET=@ot, LASTEDITOR=@cr, LASTEDITTIME=sysdate()
- WHERE CONTAINER=@ctn AND STATUS IN ('RESERVED','AVAILABLE')",
+                int deleted = db.Ado.ExecuteCommand(@"
+DELETE FROM wms_needle_inventory
+ WHERE CONTAINER=@ctn AND STATUS IN ('AVAILABLE','RESERVED')",
                     new List<SugarParameter>() {
-                        new SugarParameter("@so", outboundOrder),
-                        new SugarParameter("@ot", outtarget),
-                        new SugarParameter("@ctn", container),
-                        new SugarParameter("@cr", creator)
+                        new SugarParameter("@ctn", container)
                     });
+                if (deleted != n)
+                {
+                    throw new Exception("出库完成单针清理失败：明细删除数量(" + deleted + ")与履历数量(" + n + ")不一致!");
+                }
             }
             return n;
         }
@@ -675,7 +623,7 @@ UPDATE wms_needle_inventory
                 DataTable dt = db.Ado.GetDataTable(
                     "SELECT CONTAINER, COUNT(*) AS CNT FROM wms_needle_inventory"
                     + " WHERE CONTAINER IN (" + string.Join(",", names.ToArray()) + ")"
-                    + " AND STATUS='AVAILABLE' AND ENABLED=1 GROUP BY CONTAINER", parameters);
+                    + " AND STATUS IN ('AVAILABLE','RESERVED') AND ENABLED=1 GROUP BY CONTAINER", parameters);
                 foreach (DataRow r in dt.Rows)
                 {
                     map[r["CONTAINER"].ToString()] = Convert.ToInt32(r["CNT"]);
@@ -707,42 +655,11 @@ INSERT INTO wms_needle_transaction
       (ID, NEEDLEID, NEEDLENO, BIZTYPE, SOURCEORDER, FROMSTATUS, TOSTATUS,
        FROMITEMCODE, TOITEMCODE, FROMCONTAINER, TOCONTAINER, FROMPOSITION, TOPOSITION,
        INBOUNDSOURCE, OUTMACHINENO, OUTTARGET, REMARK, CREATOR, CREATETIME)
-SELECT UUID(), ID, NEEDLENO, @biz, @so, STATUS, @to,
+SELECT UUID(), ID, NEEDLENO, @biz, COALESCE(NULLIF(INBOUNDORDER,''), @so), STATUS, @to,
        ITEMCODE, ITEMCODE, CONTAINER, CONTAINER, POSITIONCODE, POSITIONCODE,
        INBOUNDSOURCE, OUTMACHINENO, @ot, '', @cr, sysdate()
   FROM wms_needle_inventory
  WHERE CONTAINER=@ctn AND STATUS=@fs", parameters);
-        }
-
-        /// <summary>整盒绑定履历：新针使用已生成的 ID，旧针保留批量查询得到的变更前镜像。</summary>
-        private static void WriteBindTransactions(SqlSugarClient db, List<BindNeedle> needles, string container,
-                                                   string itemcode, string inboundSource, string creator)
-        {
-            List<SugarParameter> ps = BuildBindParams(container, itemcode, inboundSource, creator);
-            List<string> values = new List<string>();
-            for (int i = 0; i < needles.Count; i++)
-            {
-                BindNeedle needle = needles[i];
-                DataRow original = needle.Original;
-                ps.Add(new SugarParameter("@id" + i, needle.Id));
-                ps.Add(new SugarParameter("@no" + i, needle.No));
-                ps.Add(new SugarParameter("@pos" + i, needle.Position));
-                ps.Add(new SugarParameter("@fs" + i, original == null ? DBNull.Value : original["STATUS"]));
-                ps.Add(new SugarParameter("@fi" + i, original == null ? DBNull.Value : original["ITEMCODE"]));
-                ps.Add(new SugarParameter("@fc" + i, original == null ? DBNull.Value : original["CONTAINER"]));
-                ps.Add(new SugarParameter("@fp" + i, original == null ? DBNull.Value : original["POSITIONCODE"]));
-                ps.Add(new SugarParameter("@rm" + i, original == null ? "新绑" : "重绑"));
-                values.Add("(UUID(), @id" + i + ", @no" + i + ", 'BIND', @ctn, @fs" + i + ", 'INBOUND_PENDING', "
-                    + "@fi" + i + ", @itemcode, @fc" + i + ", @ctn, @fp" + i + ", @pos" + i
-                    + ", @src, NULL, NULL, @rm" + i + ", @cr, sysdate())");
-            }
-            int written = db.Ado.ExecuteCommand(@"
-INSERT INTO wms_needle_transaction
-      (ID, NEEDLEID, NEEDLENO, BIZTYPE, SOURCEORDER, FROMSTATUS, TOSTATUS,
-       FROMITEMCODE, TOITEMCODE, FROMCONTAINER, TOCONTAINER, FROMPOSITION, TOPOSITION,
-       INBOUNDSOURCE, OUTMACHINENO, OUTTARGET, REMARK, CREATOR, CREATETIME)
-VALUES " + string.Join(",", values.ToArray()), ps);
-            if (written != needles.Count) throw new Exception("单针批量绑定履历写入失败（写入数量与清单不一致）!");
         }
 
         #endregion

@@ -58,11 +58,6 @@ SELECT SOURCEORDER, CONTAINER, ENDTAXI, STARTTAXI, IFNULL(SKUSEQ, 0) AS SKUSEQ
             if (header.STATE == 0)
             {
                 ReleaseLocation(db, header, editor);
-                NeedleReservationStore.ReleaseForPutout(db, header.CONTAINER, header.ID, header.ORDERID, editor);
-            }
-            else if (header.STATE == 5)
-            {
-                ReleaseAbnormalReservation(db, header, editor);
             }
 
             return true;
@@ -340,23 +335,8 @@ UPDATE wms_base_location SET OUTENABLED=1, LASTEDITOR=@EDITOR, LASTEDITTIME=SYSD
 
         public static int ReleaseAbnormalReservation(SqlSugarClient db, wms_bill_putoutheader header, string editor)
         {
-            if (string.IsNullOrWhiteSpace(header.LOCATIONCODE) || string.IsNullOrWhiteSpace(header.CONTAINER))
-                return 0;
-
-            // 异常单可能来自已到站托盘，只有盒仍在原库位且没有在途出库单时才恢复为可用。
-            var location = db.Ado.GetDataTable(@"
-SELECT ID FROM wms_base_location l
- WHERE l.ZONECODE=@ZONECODE AND l.LOCATIONCODE=@LOCATIONCODE AND l.CONTAINER=@CONTAINER AND l.ISAVIALABLE=0
-   AND NOT EXISTS (
-       SELECT 1 FROM wms_bill_putoutheader h WHERE h.CONTAINER=@CONTAINER AND h.STATE IN (0, 1) FOR UPDATE
-   )
-   AND NOT EXISTS (
-       SELECT 1 FROM wms_stocker_task t WHERE t.CONTAINER=@CONTAINER AND t.TYPE=2 AND t.STATE IN (0, 1) FOR UPDATE
-   ) FOR UPDATE", LocationParameters(header));
-            if (location.Rows.Count == 0)
-                return 0;
-
-            return NeedleReservationStore.ReleaseForPutout(db, header.CONTAINER, header.ID, header.ORDERID, editor);
+            // 简化单针流程后出库建单不再预占单针，取消异常单无需操作单针表。
+            return 0;
         }
 
         private static void DeletePendingTasks(SqlSugarClient db, wms_bill_putoutheader header)

@@ -61,6 +61,7 @@
                         </div>
                         <div class="layui-inline">
                             <button type="button" class="layui-btn layui-btn-sm" onclick="searchClick()"><i class="layui-icon">&#xe615;</i>查询</button>
+                            <button type="button" class="layui-btn layui-btn-normal layui-btn-sm" onclick="searchHistoryClick()"><i class="layui-icon">&#xe60e;</i>按针号查履历</button>
                             <button type="button" class="layui-btn layui-btn-primary layui-btn-sm" onclick="resetClick()"><i class="layui-icon">&#xe669;</i>重置</button>
                         </div>
                     </div>
@@ -219,6 +220,18 @@
             form.render();
             searchClick();
         });
+    }
+
+    // 出库完成后明细已删除，支持直接输入针号查询历史履历
+    function searchHistoryClick() {
+        var needleNo = $.trim($('input[name=searchNEEDLENO]').val() || '');
+        if (!needleNo) {
+            layui.use(['layer'], function () {
+                layer.msg('请先输入针号', { icon: 0 });
+            });
+            return;
+        }
+        showHistory(needleNo);
     }
 
     function openBoxDetail(container) {

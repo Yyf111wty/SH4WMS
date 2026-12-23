@@ -429,11 +429,6 @@ namespace TRXWMS.BILL.WCS
             {
                 if (OutboundCancellationStore.ReleaseLocation(db, header, editor))
                     releasedLocations++;
-                releasedNeedles += NeedleReservationStore.ReleaseForPutout(db, header.CONTAINER, header.ID, header.ORDERID, editor);
-            }
-            else
-            {
-                releasedNeedles += OutboundCancellationStore.ReleaseAbnormalReservation(db, header, editor);
             }
 
             return taskAffected;
@@ -1096,13 +1091,10 @@ WHERE ID=@ID AND ORDERID=@ORDERID AND SKUSEQ=@SKUSEQ
 
                         if (!OutboundCancellationStore.ReleaseLocation(db, header, editor))
                             throw new InvalidOperationException("托盘 " + header.CONTAINER + " 原库位出库占用未能释放");
-                        int releasedForHeader = NeedleReservationStore.ReleaseForPutout(
-                            db, header.CONTAINER, header.ID, header.ORDERID, editor);
 
                         headerAffected++;
                         taskAffected += updatedTasks;
                         released++;
-                        releasedNeedles += releasedForHeader;
                     }
 
                     transaction.Commit();
@@ -1368,14 +1360,11 @@ WHERE ID=@ID AND ORDERID=@ORDERID AND SKUSEQ=@SKUSEQ
 
                         if (!OutboundCancellationStore.ReleaseLocation(db, header, editor))
                             throw new InvalidOperationException("原库位出库占用未能释放，请检查库存和库位状态");
-                        int releasedForHeader = NeedleReservationStore.ReleaseForPutout(
-                            db, header.CONTAINER, header.ID, header.ORDERID, editor);
 
                         transaction.Commit();
                         headerAffected++;
                         taskAffected += updatedTasks;
                         released++;
-                        releasedNeedles += releasedForHeader;
                     }
                 }
                 catch (Exception ex)

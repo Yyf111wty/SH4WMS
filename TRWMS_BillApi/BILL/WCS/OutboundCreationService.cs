@@ -38,7 +38,7 @@ namespace TRXWMS.BILL.WCS
     }
 
     /// <summary>
-    /// 出库建单统一入口：占盒、出库单头/明细、堆垛机任务与单针预占。
+    /// 出库建单统一入口：占盒、出库单头/明细与堆垛机任务（盒占用由库位 OUTENABLED 控制，出库建单不操作单针表）。
     /// 调用方负责开启并提交/回滚事务。
     /// </summary>
     public static class OutboundCreationService
@@ -130,25 +130,8 @@ namespace TRXWMS.BILL.WCS
                     new SugarParameter("@WORKNAME", string.IsNullOrEmpty(cmd.WorkName) ? (object)DBNull.Value : cmd.WorkName)
                 });
 
-            if (cmd.ReserveNeedles)
-            {
-                if (!string.IsNullOrEmpty(cmd.ReplacementAbnormalContainer))
-                {
-                    NeedleService.ReserveReplacementContainer(
-                        db, cmd.Container, cmd.ReplacementAbnormalContainer,
-                        string.IsNullOrEmpty(cmd.ReserveOrderId) ? cmd.OrderId : cmd.ReserveOrderId,
-                        cmd.Target, taskCreator);
-                }
-                else
-                {
-                    string reserveOrderId = !string.IsNullOrEmpty(cmd.ReserveOrderId)
-                        ? cmd.ReserveOrderId
-                        : (string.IsNullOrEmpty(cmd.OrderId) ? headerId : cmd.OrderId);
-                    NeedleService.ReserveContainer(db, cmd.Container, reserveOrderId,
-                        cmd.ReserveMachineNo, cmd.Target, cmd.ReserveFlowName);
-                }
-            }
-
+            // 简化单针流程：盒占用由上方 ClaimBox（wms_base_location.OUTENABLED=0）原子保证，
+            // 出库建单不再逐针写 RESERVED 状态和预占履历，仅在出库完成时写 OUTBOUND 履历并删除明细。
             return new OutboundCreateResult { HeaderId = headerId, TaskId = taskId };
         }
 

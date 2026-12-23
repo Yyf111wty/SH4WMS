@@ -13,8 +13,8 @@ using TR.ORM;
 namespace TRXWMS_Website.Helper
 {
     /// <summary>
-    /// 单针改造（第八批）：PC 端清库位/清托盘物料删除台账时，同步把该盒未出库的针
-    /// 置 ADJUSTED_OUT 并写 ADJUST_OUT 履历，杜绝"删了台账、针留库中"的假库存。
+    /// 单针改造（第八批 / 流程简化）：PC 端清库位/清托盘物料删除台账时，同步把该盒未出库的针
+    /// 写入 ADJUST_OUT 履历并从 wms_needle_inventory 删除，杜绝"删了台账、针留库中"的假库存。
     /// 使用独立 SqlSugarClient + 手动 BeginTran 事务，不占用共享 SugarContext
     /// 单例的事务状态，避免污染站点其它并发请求。
     /// 盒无针数据（改造上线前的历史盒且未做初始化）时返回 0，静默跳过=旧行为。
@@ -61,16 +61,15 @@ SELECT UUID(),i.ID,i.NEEDLENO,'ADJUST_OUT',@src,i.STATUS,'ADJUSTED_OUT',
   FROM wms_needle_inventory i
  WHERE i.CONTAINER=@ctn AND i.ENABLED=1 AND i.STATUS IN " + PENDING_STATUSES;
 
-            string sqlUpd = @"
-UPDATE wms_needle_inventory
-   SET STATUS='ADJUSTED_OUT', LASTEDITOR=@usr, LASTEDITTIME=sysdate()
+            string sqlDel = @"
+DELETE FROM wms_needle_inventory
  WHERE CONTAINER=@ctn AND ENABLED=1 AND STATUS IN " + PENDING_STATUSES;
 
             return SqlSugarClientFactory.ExecuteWithoutRequestSynchronizationContext(() =>
             {
                 using (SqlSugarClient db = CreateIndependentClient())
                 {
-                    int flipped = 0;
+                    int deleted = 0;
                     int txn = 0;
 
                     // 手动事务（与 BillApi NeedleService 同款 API，BeginTran/Commit/Rollback 在
@@ -79,11 +78,14 @@ UPDATE wms_needle_inventory
                     try
                     {
                         txn = db.Ado.ExecuteCommand(sqlTxn, ps);
-                        flipped = db.Ado.ExecuteCommand(sqlUpd, ps);
-                        if (txn != flipped)
+                        if (txn > 0)
                         {
-                            // 履历与当前表必须同数，异常（并发翻转等）时整体回滚
-                            throw new Exception("单针调整出库履历与状态更新行数不一致，操作已回滚");
+                            deleted = db.Ado.ExecuteCommand(sqlDel, ps);
+                            if (txn != deleted)
+                            {
+                                // 履历与明细删除必须同数，异常（并发翻转等）时整体回滚
+                                throw new Exception("单针调整出库履历与明细删除行数不一致，操作已回滚");
+                            }
                         }
                         db.Ado.CommitTran();
                     }
@@ -93,7 +95,7 @@ UPDATE wms_needle_inventory
                         throw;
                     }
 
-                    return flipped;
+                    return deleted;
                 }
             });
         }

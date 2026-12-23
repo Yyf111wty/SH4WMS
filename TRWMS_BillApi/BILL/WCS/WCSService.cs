@@ -2957,7 +2957,7 @@ FROM wms_bill_putinbindingheader WHERE  CONTAINER=@CONTAINER AND LOCATIONCODE=@L
                         //                        var headid = bingID.Rows[0][0].ToString();
 
                         sql = @"
-SELECT ITEMCODE,LOT,TASK_NO_SN
+SELECT ITEMCODE,LOT,TASK_NO_SN,QTY
 FROM wms_bill_putinbindingbody 
 WHERE HEADERID=@HEADERID   ";
                         var bodylist = dbcontext.Db.Ado.GetDataTable(sql, new List<SugarParameter>() {
@@ -2966,18 +2966,23 @@ WHERE HEADERID=@HEADERID   ";
                 });
                         LapStage(stageWatch, timingTrace, "入库-查询明细");
 
-                        // ===== 单针改造：入库完成，本盒针 INBOUND_PENDING→AVAILABLE（历史盒无针数据自动跳过，返回 0） =====
+                        // ===== 单针改造：入库完成，本盒针 INBOUND_PENDING→AVAILABLE 并写 INBOUND 履历（历史盒无针数据自动跳过，返回 0） =====
                         // needleQty = 本盒实际翻转针数，用于同步库存台账 QTY 与入库单明细 QTY
                         int needleQty = NeedleService.MarkInboundComplete(dbcontext.Db, container, "WCS");
                         LapStage(stageWatch, timingTrace, "入库-单针翻转");
                         if (needleQty > 0)
                         {
-                            // 同步入库单明细 QTY = 盒内实际针数
-                            dbcontext.Db.Ado.ExecuteCommand("UPDATE wms_bill_putinbindingbody SET QTY=@QTY, LASTEDITTIME=sysdate() WHERE HEADERID=@HEADERID",
-                                new List<SugarParameter>() {
-                                    new SugarParameter("@QTY", needleQty),
-                                    new SugarParameter("@HEADERID", headid)
-                                });
+                            // 仅当明细 QTY 尚未同步为实际针数时才回写，避免重复 UPDATE
+                            bool needSyncBodyQty = bodylist == null || bodylist.Rows.Count == 0
+                                || bodylist.AsEnumerable().Any(r => r["QTY"] == DBNull.Value || Convert.ToInt32(r["QTY"]) != needleQty);
+                            if (needSyncBodyQty)
+                            {
+                                dbcontext.Db.Ado.ExecuteCommand("UPDATE wms_bill_putinbindingbody SET QTY=@QTY, LASTEDITTIME=sysdate() WHERE HEADERID=@HEADERID",
+                                    new List<SugarParameter>() {
+                                        new SugarParameter("@QTY", needleQty),
+                                        new SugarParameter("@HEADERID", headid)
+                                    });
+                            }
                         }
 
                         //若有明细则添加（合并为单条批量 INSERT，减少事务内往返）
@@ -8638,17 +8643,34 @@ WHERE CONTAINER = @barcode AND STATE < 1";
                             continue;
                         }
 
+                        // 出库完成后明细已删除，优先按本次出库单头 ID 从履历表查询（走 idx_needle_txn_ctn_so_biz）；
+                        // 兼容切换期：若为简化前已完成出库的老盒，回退查一次 wms_needle_inventory。
+                        string outboundHeaderId = glist.Rows[0]["OUTBOUNDORDER"].ToString();
                         var needleTable = dbcontext.Db.Ado.GetDataTable(@"
-                            SELECT NEEDLENO, POSITIONCODE
-                            FROM wms_needle_inventory
-                            WHERE CONTAINER = @CONTAINER
-                              AND RESERVEORDER = @OUTBOUNDORDER
-                              AND STATUS <> 'BIND_CANCELLED'",
+                            SELECT NEEDLENO, TOPOSITION AS POSITIONCODE
+                            FROM wms_needle_transaction
+                            WHERE TOCONTAINER = @CONTAINER
+                              AND SOURCEORDER = @OUTBOUNDORDER
+                              AND BIZTYPE = 'OUTBOUND'",
                             new List<SugarParameter>()
                             {
                                 new SugarParameter("@CONTAINER", item),
-                                new SugarParameter("@OUTBOUNDORDER", glist.Rows[0]["OUTBOUNDORDER"].ToString())
+                                new SugarParameter("@OUTBOUNDORDER", outboundHeaderId)
                             });
+                        if (needleTable.Rows.Count == 0)
+                        {
+                            needleTable = dbcontext.Db.Ado.GetDataTable(@"
+                                SELECT NEEDLENO, POSITIONCODE
+                                FROM wms_needle_inventory
+                                WHERE CONTAINER = @CONTAINER
+                                  AND RESERVEORDER = @OUTBOUNDORDER
+                                  AND STATUS <> 'BIND_CANCELLED'",
+                                new List<SugarParameter>()
+                                {
+                                    new SugarParameter("@CONTAINER", item),
+                                    new SugarParameter("@OUTBOUNDORDER", outboundHeaderId)
+                                });
+                        }
                         if (needleTable.Rows.Count == 0)
                         {
                             s.Content = "缺少本次出库针记录";
@@ -11010,7 +11032,8 @@ VALUES
                                     if (db.Insertable(bodymodel).ExecuteCommand() != 1) throw new Exception("导入数据错误!");
                                 }
 
-                                NeedleService.BindNeedles(db, s, code, inboundHeaderId, SUPPLIERID, needlesForBox, "手持扫描");
+                                NeedleService.BindNeedles(db, s, code, inboundHeaderId, SUPPLIERID, needlesForBox, "手持扫描",
+                                    clearStalePending: existingHeader != null);
                                 reslutJson.success = true;
                                 reslutJson.msg = code + "入库单生成成功!";
                             }
@@ -11189,7 +11212,8 @@ VALUES
                 // ===== 单针改造：绑定/换绑本盒针清单（回流必须携带真实针号，空槽位已在解析时跳过，不做临时针兜底） =====
                 if (inboundHeaderId != null)
                 {
-                    NeedleService.BindNeedles(db, barcode, code, inboundHeaderId, "备刀机回流", needleArr, "备刀机回流");
+                    NeedleService.BindNeedles(db, barcode, code, inboundHeaderId, "备刀机回流", needleArr, "备刀机回流",
+                        clearStalePending: existingHeader != null);
                     db.Ado.CommitTran(); // 单针改造：单据+针清单同事务提交
                     reslutJson.Success = true;
                     reslutJson.Code = 1;
@@ -11377,7 +11401,8 @@ VALUES
                                     if (db.Insertable(bodymodel).ExecuteCommand() != 1) throw new Exception("导入数据错误!");
                                 }
 
-                                NeedleService.BindNeedles(db, s, code, inboundHeaderId, null, needlesForBox, "手持扫描");
+                                NeedleService.BindNeedles(db, s, code, inboundHeaderId, null, needlesForBox, "手持扫描",
+                                    clearStalePending: existingHeader != null);
                                 reslutJson.success = true;
                                 reslutJson.msg = code + "入库单生成成功!";
                             }
